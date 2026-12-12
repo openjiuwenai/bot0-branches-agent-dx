@@ -1,58 +1,10 @@
 #![cfg(feature = "test-memory")]
-use adx_agent_core::{activator::AliasUpdate, TemplateDraft};
-use adx_agent_store::{
-    AgentState, Error, Index, Key, MemoryRepository, Record, RedisRepository, Repository, Result,
-    Transaction,
-};
+mod support;
+use adx_agent_core::activator::{AliasSnapshot, AliasUpdate};
+use adx_agent_store::{AgentState, MemoryRepository, Repository};
 use serde_json::json;
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
-
-struct LoseCommitReply {
-    inner: Arc<dyn Repository>,
-    armed: AtomicBool,
-}
-
-#[async_trait::async_trait]
-impl Repository for LoseCommitReply {
-    async fn get(&self, key: &Key) -> Result<Option<Record>> {
-        self.inner.get(key).await
-    }
-
-    async fn commit(&self, transaction: &Transaction) -> Result<bool> {
-        let committed = self.inner.commit(transaction).await?;
-        if committed && self.armed.swap(false, Ordering::SeqCst) {
-            return Err(Error::OutcomeUnknown("lost alias update reply".into()));
-        }
-        Ok(committed)
-    }
-
-    async fn page(
-        &self,
-        index: &Index,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<Vec<(String, Record)>> {
-        self.inner.page(index, after, limit).await
-    }
-}
-
-fn shared_draft(wait_ms: u32) -> TemplateDraft {
-    let mut draft: TemplateDraft = serde_json::from_value(json!({
-        "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-        "resources":{"cpu_millis":1000,"memory_mib":512},
-        "shared_service":true,"service":[{"protocol":"http","port":8080}],
-        "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-    }))
-    .unwrap();
-    draft.admission_wait_timeout_ms = std::num::NonZeroU32::new(wait_ms);
-    draft
-}
+use std::sync::{atomic::Ordering, Arc};
+use support::{allocate, prod_scope, read_pool, redis_clients, shared_draft, LoseCommitReply};
 
 fn request(alias: &str, operation_id: &str) -> serde_json::Value {
     json!({
@@ -70,10 +22,19 @@ fn request(alias: &str, operation_id: &str) -> serde_json::Value {
     })
 }
 
+async fn update_alias(
+    state: &AgentState,
+    body: serde_json::Value,
+) -> adx_agent_store::Result<AliasSnapshot> {
+    state
+        .update_alias(&serde_json::from_value(body).unwrap())
+        .await
+}
+
 async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     let dropped = Arc::new(LoseCommitReply {
         inner: first,
-        armed: AtomicBool::new(false),
+        armed: Default::default(),
     });
     let a = AgentState::new(dropped.clone());
     let b = AgentState::new(second);
@@ -89,24 +50,14 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     let (one, two) = tokio::join!(a.update_alias(&update), b.update_alias(&update));
     let snapshot = one.unwrap();
     assert_eq!(snapshot.revision, two.unwrap().revision);
-    let pool = b
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = read_pool(&b, "prod").await;
     assert_eq!(pool.target_by_version, [("1".into(), 2)].into());
     assert_eq!(pool.policy.admission_wait_ms(&version), 1000);
     let mut beta = request("beta", "op1");
     beta["service_pool"]["reserved_replicas"] = json!(1);
-    b.update_alias(&serde_json::from_value(beta).unwrap())
-        .await
-        .unwrap();
+    update_alias(&b, beta).await.unwrap();
     assert_eq!(
-        a.service_pool("tenant", "chat", "beta")
-            .await
-            .unwrap()
-            .unwrap()
-            .target_by_version,
+        read_pool(&a, "beta").await.target_by_version,
         [("1".into(), 1)].into()
     );
     let mut weight_only = initial.clone();
@@ -114,10 +65,7 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
     weight_only["expected_revision"] = json!(snapshot.revision);
     weight_only["operation_id"] = json!("op2");
     weight_only["config"]["versions"][0]["weight"] = json!(42);
-    let updated = b
-        .update_alias(&serde_json::from_value(weight_only.clone()).unwrap())
-        .await
-        .unwrap();
+    let updated = update_alias(&b, weight_only).await.unwrap();
     assert_eq!(
         updated
             .service_pool
@@ -126,17 +74,11 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
             .admission_wait_ms(&version),
         1000
     );
-    assert!(a
-        .update_alias(&serde_json::from_value(initial.clone()).unwrap())
-        .await
-        .is_ok());
+    assert!(a.update_alias(&update).await.is_ok());
     let mut stale = initial.clone();
     stale["operation_id"] = json!("stale");
     stale["expected_revision"] = json!(snapshot.revision);
-    assert!(a
-        .update_alias(&serde_json::from_value(stale).unwrap())
-        .await
-        .is_err());
+    assert!(update_alias(&a, stale).await.is_err());
     let mut invalid = initial.clone();
     invalid["service_pool"]["admission_wait_timeout_ms"] = json!(0);
     assert!(serde_json::from_value::<AliasUpdate>(invalid).is_err());
@@ -148,19 +90,13 @@ async fn exercise(first: Arc<dyn Repository>, second: Arc<dyn Repository>) {
         .unwrap()
         .remove("admission_wait_timeout_ms");
     dropped.armed.store(true, Ordering::SeqCst);
-    let cleared = a
-        .update_alias(&serde_json::from_value(clear.clone()).unwrap())
-        .await
-        .unwrap();
+    let cleared = update_alias(&a, clear.clone()).await.unwrap();
     assert_eq!(
         cleared.service_pool.unwrap().admission_wait_ms(&version),
         5000
     );
     clear["service_pool"]["reserved_replicas"] = json!(1);
-    assert!(b
-        .update_alias(&serde_json::from_value(clear).unwrap())
-        .await
-        .is_err());
+    assert!(update_alias(&b, clear).await.is_err());
 }
 
 #[tokio::test]
@@ -172,19 +108,7 @@ async fn alias_pool_configuration_in_memory() {
 #[tokio::test]
 #[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
 async fn alias_pool_configuration_with_independent_redis_clients() {
-    let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
-    let namespace = format!("alias-test-{}", uuid::Uuid::new_v4());
-    let timeout = Duration::from_secs(3);
-    let a = Arc::new(
-        RedisRepository::connect(&url, &namespace, timeout)
-            .await
-            .unwrap(),
-    );
-    let b = Arc::new(
-        RedisRepository::connect(&url, &namespace, timeout)
-            .await
-            .unwrap(),
-    );
+    let (a, b) = redis_clients().await;
     exercise(a, b).await;
 }
 
@@ -201,36 +125,15 @@ async fn independent_alias_member_intents_hold_physical_slots() {
 
     let mut prod = request("prod", "op1");
     prod["service_pool"]["max_replicas"] = json!(2);
-    let snapshot = a
-        .update_alias(&serde_json::from_value(prod.clone()).unwrap())
-        .await
-        .unwrap();
+    let snapshot = update_alias(&a, prod.clone()).await.unwrap();
     let mut beta = request("beta", "op1");
     beta["service_pool"]["reserved_replicas"] = json!(1);
-    let beta = b
-        .update_alias(&serde_json::from_value(beta).unwrap())
-        .await
-        .unwrap();
-    let (one, two) = tokio::join!(
-        a.reserve_service_member(&snapshot.config, &snapshot.revision, "1", None),
-        b.reserve_service_member(&snapshot.config, &snapshot.revision, "1", None),
-    );
-    one.unwrap();
-    two.unwrap();
-    let _ = a
-        .reserve_service_member(&snapshot.config, &snapshot.revision, "1", None)
-        .await
-        .unwrap();
-    assert!(b
-        .reserve_service_member(&snapshot.config, &snapshot.revision, "1", None)
-        .await
-        .unwrap()
-        .is_none());
-    let beta_member = b
-        .reserve_service_member(&beta.config, &beta.revision, "1", None)
-        .await
-        .unwrap()
-        .unwrap();
+    let beta = update_alias(&b, beta).await.unwrap();
+    let _ = tokio::join!(allocate(&a, &snapshot, "1"), allocate(&b, &snapshot, "1"));
+    // A conflicting reservation may defer a slot to the next reconciliation.
+    let _ = allocate(&a, &snapshot, "1").await;
+    assert!(allocate(&b, &snapshot, "1").await.is_none());
+    let beta_member = allocate(&b, &beta, "1").await.unwrap();
     let members = a.service_members(&snapshot.config, None, 20).await.unwrap();
     assert_eq!(members.len(), 2);
     let member = &members[0].1;
@@ -262,40 +165,19 @@ async fn independent_alias_member_intents_hold_physical_slots() {
     prod["operation_id"] = json!("op2");
     prod["expected_revision"] = json!(snapshot.revision);
     prod["config"]["versions"] = json!([{"version":"1","weight":0},{"version":"2","weight":1}]);
-    let switched = a
-        .update_alias(&serde_json::from_value(prod).unwrap())
-        .await
-        .unwrap();
-    assert!(a
-        .reserve_service_member(&switched.config, &switched.revision, "2", None)
-        .await
-        .unwrap()
-        .is_none());
+    let switched = update_alias(&a, prod).await.unwrap();
+    assert!(allocate(&a, &switched, "2").await.is_none());
 }
 
 #[tokio::test]
 async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity() {
-    use adx_agent_core::{
-        activator::AliasRequest,
-        service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
-    };
+    use adx_agent_core::service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind};
     let a = AgentState::new(Arc::new(MemoryRepository::default()));
     let draft = shared_draft(0);
     a.publish("tenant", &draft).await.unwrap();
-    a.update_alias(&serde_json::from_value(request("prod", "op1")).unwrap())
-        .await
-        .unwrap();
-    let initial = a
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
-    let scaled = initial;
-    let scope = AliasRequest {
-        tenant: "tenant".into(),
-        template: "chat".into(),
-        alias: "prod".into(),
-    };
+    update_alias(&a, request("prod", "op1")).await.unwrap();
+    let scaled = read_pool(&a, "prod").await;
+    let scope = prod_scope();
     let cmd = PoolCommand {
         scope: scope.clone(),
         operation_id: "manual".into(),
@@ -308,11 +190,7 @@ async fn durable_scaling_rejects_stale_decisions_and_recovers_operation_identity
         op.revision
     );
     a.plan_service_capacity(&scaled).await.unwrap();
-    let manual = a
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let manual = read_pool(&a, "prod").await;
     assert_eq!(manual.target_by_version, [("1".into(), 4)].into());
     let mut stale = cmd.clone();
     stale.operation_id = "stale".into();

@@ -30,6 +30,25 @@ struct Platform {
     deletions: Mutex<Vec<String>>,
 }
 
+impl Platform {
+    fn fail(&self, id: &str) {
+        self.records.lock().unwrap().get_mut(id).unwrap().phase = EnvironmentPhase::Failed;
+    }
+
+    fn take_deleted(&self, id: &str) -> EnvironmentObservation {
+        let mut record = self.records.lock().unwrap().remove(id).unwrap();
+        record.phase = EnvironmentPhase::Deleted;
+        record
+    }
+
+    fn confirm_deleted(&self, record: EnvironmentObservation) {
+        self.deleted
+            .lock()
+            .unwrap()
+            .insert(record.id.clone(), record);
+    }
+}
+
 #[async_trait::async_trait]
 impl Environment for Platform {
     async fn create(
@@ -163,18 +182,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     service.reconcile_service_pools(&routes).await.unwrap();
     let member = first_member(&state, &update).await;
     let id = &member.environment_id;
-    let mut record = {
-        let mut records = platform.records.lock().unwrap();
-        let record = records.get_mut(id).unwrap();
-        record.ready = true;
-        record.clone()
-    };
-    let runtime_id = record.runtime_id.clone();
-    routes
-        .0
-        .lock()
-        .unwrap()
-        .insert(id.clone(), runtime_id.clone().unwrap());
+    let runtime_id = route_member(&platform, &routes, id);
     service.reconcile_service_pools(&routes).await.unwrap();
     let request = call("request", "one", Some(0));
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
@@ -207,6 +215,14 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
         })
         .await
         .unwrap();
+    let in_flight = async || {
+        state
+            .session(&request.scope)
+            .await
+            .unwrap()
+            .unwrap()
+            .in_flight
+    };
     let receipt_query = PoolQuery {
         scope: scope.clone(),
         query: PoolQueryKind::Receipt {
@@ -215,8 +231,15 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
         },
     };
 
+    let read_receipt = async || {
+        state
+            .query_service_pool(&receipt_query)
+            .await
+            .unwrap()
+            .unwrap()
+    };
     routes.0.lock().unwrap().remove(id);
-    platform.records.lock().unwrap().remove(id);
+    let mut record = platform.take_deleted(id);
     service.reconcile_service_pools(&routes).await.unwrap();
     assert!(
         !current_member(&state, &member.binding)
@@ -224,7 +247,6 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
             .old_runtime_terminated
     );
 
-    record.phase = EnvironmentPhase::Deleted;
     record.runtime_id = Some("different-runtime".into());
     if replaced {
         platform.records.lock().unwrap().insert(
@@ -236,32 +258,13 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
             },
         );
     }
-    platform
-        .deleted
-        .lock()
-        .unwrap()
-        .insert(id.clone(), record.clone());
+    platform.confirm_deleted(record.clone());
     service.reconcile_service_pools(&routes).await.unwrap();
-    assert_eq!(
-        state
-            .query_service_pool(&receipt_query)
-            .await
-            .unwrap()
-            .unwrap()["phase"],
-        "suspect"
-    );
-    assert_eq!(
-        state
-            .session(&request.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .in_flight,
-        1
-    );
+    assert_eq!(read_receipt().await["phase"], "suspect");
+    assert_eq!(in_flight().await, 1);
 
-    record.runtime_id = runtime_id.clone();
-    platform.deleted.lock().unwrap().insert(id.clone(), record);
+    record.runtime_id = Some(runtime_id.clone());
+    platform.confirm_deleted(record);
     service.reconcile_service_pools(&routes).await.unwrap();
     let stopped = current_member(&state, &member.binding).await;
     assert!(stopped.runtime_teardown_confirmed);
@@ -278,23 +281,11 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
         state.finish_service_member_delete(&stopped).await.unwrap();
     }
     service.reconcile_service_pools(&routes).await.unwrap();
-    let settled = state
-        .query_service_pool(&receipt_query)
-        .await
-        .unwrap()
-        .unwrap();
+    let settled = read_receipt().await;
     assert_eq!(settled["phase"], "completed");
     assert_eq!(settled["admission_id"], receipt.admission_id);
     assert_eq!(settled["mapping_revision"], receipt.mapping.revision);
-    assert_eq!(
-        state
-            .session(&request.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .in_flight,
-        0
-    );
+    assert_eq!(in_flight().await, 0);
     let operation = state
         .query_service_pool(&PoolQuery {
             scope,
@@ -318,7 +309,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     service.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(
         platform.released.lock().unwrap().as_slice(),
-        std::slice::from_ref(&runtime_id.unwrap())
+        std::slice::from_ref(&runtime_id)
     );
     assert!(state
         .service_runtime_retentions(&update.config, None, 10)
@@ -347,6 +338,17 @@ impl RouteReadiness for Routes {
     }
 }
 
+async fn two_version_alias(state: &AgentState, service: &Activator) -> AliasUpdate {
+    let draft = shared_draft(0);
+    for _ in 0..2 {
+        state.publish("tenant", &draft).await.unwrap();
+    }
+    let mut update = alias("prod", 1);
+    update.service_pool.as_mut().unwrap().max_replicas = 1;
+    update.expected_revision = Some(service.update_alias(&update).await.unwrap().revision);
+    update
+}
+
 async fn first_member(state: &AgentState, update: &AliasUpdate) -> ServiceMember {
     state
         .service_members(&update.config, None, 10)
@@ -354,6 +356,15 @@ async fn first_member(state: &AgentState, update: &AliasUpdate) -> ServiceMember
         .unwrap()
         .remove(0)
         .1
+}
+
+async fn environment_phase(state: &AgentState, member: &ServiceMember) -> ServiceMemberPhase {
+    state
+        .service_member_by_environment("tenant", &member.environment_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .phase
 }
 
 async fn current_member(state: &AgentState, binding: &adx_agent_core::Scope) -> ServiceMember {
@@ -483,28 +494,25 @@ async fn pool_reuses_stable_id_and_waits_for_its_exact_gateway_route() {
             .ready = true;
     }
     assert_eq!(platform.attempts.lock().unwrap().len(), 3);
-    a.reconcile_service_pools(&routes).await.unwrap();
-    for member in &members {
-        assert_eq!(
-            current_member(&state, &member.binding).await.phase,
-            ServiceMemberPhase::Unknown
-        );
-        routes
-            .0
-            .lock()
-            .unwrap()
-            .insert(member.environment_id.clone(), "old-runtime".into());
-    }
-    b.reconcile_service_pools(&routes).await.unwrap();
-    for member in &members {
-        assert_eq!(
-            current_member(&state, &member.binding).await.phase,
-            ServiceMemberPhase::Unknown
-        );
-        routes.0.lock().unwrap().insert(
-            member.environment_id.clone(),
-            format!("runtime-{}", member.environment_id),
-        );
+    // Both an absent route and a route for the previous runtime must keep the member unavailable.
+    for (service, stale) in [(&a, true), (&b, false)] {
+        service.reconcile_service_pools(&routes).await.unwrap();
+        for member in &members {
+            assert_eq!(
+                current_member(&state, &member.binding).await.phase,
+                ServiceMemberPhase::Unknown
+            );
+            let runtime = if stale {
+                "old-runtime".into()
+            } else {
+                format!("runtime-{}", member.environment_id)
+            };
+            routes
+                .0
+                .lock()
+                .unwrap()
+                .insert(member.environment_id.clone(), runtime);
+        }
     }
     a.reconcile_service_pools(&routes).await.unwrap();
     for member in &members {
@@ -514,13 +522,7 @@ async fn pool_reuses_stable_id_and_waits_for_its_exact_gateway_route() {
         );
     }
     let member = members[0];
-    platform
-        .records
-        .lock()
-        .unwrap()
-        .get_mut(&member.environment_id)
-        .unwrap()
-        .phase = EnvironmentPhase::Failed;
+    platform.fail(&member.environment_id);
     b.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(
         current_member(&state, &member.binding).await.phase,
@@ -564,11 +566,10 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
         },
     );
     let request = |id: String| call(&id, "s1", Some(120));
-    let mut admitted = Vec::new();
-    for index in 0..8 {
-        let request = request(format!("admitted-{index}"));
-        let receipt = reserve(&state, &request, 10_000).await;
-        admitted.push((request, receipt));
+    let original = request("admitted-0".into());
+    let receipt = reserve(&state, &original, 10_000).await;
+    for index in 1..8 {
+        reserve(&state, &request(format!("admitted-{index}")), 10_000).await;
     }
     let wait = |req: AdmissionRequest| {
         let service = service.clone();
@@ -601,9 +602,8 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
     let second = wait(request("second-wait".into()));
     tokio::task::yield_now().await;
     assert!(!second.is_finished());
-    let (old, receipt) = &admitted[0];
     state
-        .complete_service_request(old, &receipt.admission_id)
+        .complete_service_request(&original, &receipt.admission_id)
         .await
         .unwrap();
     clock.store(1200, Ordering::SeqCst);
@@ -640,12 +640,7 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let routes = Routes::default();
-    let draft = shared_draft(0);
-    state.publish("tenant", &draft).await.unwrap();
-    state.publish("tenant", &draft).await.unwrap();
-    let mut update = alias("prod", 1);
-    update.service_pool.as_mut().unwrap().max_replicas = 1;
-    let snapshot = service.update_alias(&update).await.unwrap();
+    let mut update = two_version_alias(&state, &service).await;
 
     platform
         .omit_runtime_on_create
@@ -672,19 +667,12 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
         assert_eq!(deferred.creation_attempts[&old.environment_id].number, 1);
     }
 
-    let mut proof = platform
-        .records
-        .lock()
-        .unwrap()
-        .remove(&old.environment_id)
-        .unwrap();
-    proof.phase = EnvironmentPhase::Deleted;
+    let proof = platform.take_deleted(&old.environment_id);
     assert!(platform
         .get("tenant", &old.environment_id)
         .await
         .unwrap()
         .is_none());
-    update.expected_revision = Some(snapshot.revision);
     update.operation_id = Some("switch-after-failed-start".into());
     update.config.versions[0].version = "2".into();
     service.update_alias(&update).await.unwrap();
@@ -703,11 +691,7 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
 
     let mut other_runtime = proof.clone();
     other_runtime.runtime_id = Some("wrong-runtime".into());
-    platform
-        .deleted
-        .lock()
-        .unwrap()
-        .insert(old.environment_id.clone(), other_runtime);
+    platform.confirm_deleted(other_runtime);
     platform
         .failed_creations
         .lock()
@@ -716,11 +700,7 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
     service.reconcile_service_pools(&routes).await.unwrap();
     assert_still_deleting().await;
 
-    platform
-        .deleted
-        .lock()
-        .unwrap()
-        .insert(old.environment_id.clone(), proof.clone());
+    platform.confirm_deleted(proof.clone());
     platform
         .failed_creations
         .lock()
@@ -739,12 +719,7 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
     route_member(&platform, &routes, &new.environment_id);
     service.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(
-        state
-            .service_member_by_environment("tenant", &new.environment_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .phase,
+        environment_phase(&state, &new).await,
         ServiceMemberPhase::Ready
     );
 }
@@ -791,19 +766,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
         .unwrap();
     let idle_before = state.session(&idle_request.scope).await.unwrap().unwrap();
 
-    let mut stopped = platform
-        .records
-        .lock()
-        .unwrap()
-        .get(&old.environment_id)
-        .unwrap()
-        .clone();
-    stopped.phase = EnvironmentPhase::Failed;
-    platform
-        .records
-        .lock()
-        .unwrap()
-        .insert(old.environment_id.clone(), stopped.clone());
+    platform.fail(&old.environment_id);
     for _ in 0..2 {
         service.reconcile_service_pools(&routes).await.unwrap();
     }
@@ -812,13 +775,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     assert!(!failed.old_runtime_stopped());
     assert!(platform.deletions.lock().unwrap().is_empty());
 
-    platform.records.lock().unwrap().remove(&old.environment_id);
-    stopped.phase = EnvironmentPhase::Deleted;
-    platform
-        .deleted
-        .lock()
-        .unwrap()
-        .insert(old.environment_id.clone(), stopped);
+    platform.confirm_deleted(platform.take_deleted(&old.environment_id));
     for _ in 0..4 {
         service.reconcile_service_pools(&routes).await.unwrap();
     }
@@ -902,12 +859,7 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
     let platform = Arc::new(Platform::default());
     let service = Activator::new(state.clone(), platform.clone());
     let routes = Routes::default();
-    let draft = shared_draft(0);
-    state.publish("tenant", &draft).await.unwrap();
-    state.publish("tenant", &draft).await.unwrap();
-    let mut update = alias("prod", 1);
-    update.service_pool.as_mut().unwrap().max_replicas = 1;
-    let snapshot = service.update_alias(&update).await.unwrap();
+    let mut update = two_version_alias(&state, &service).await;
     service.reconcile_service_pools(&routes).await.unwrap();
     let old = first_member(&state, &update).await;
     let old_runtime = route_member(&platform, &routes, &old.environment_id);
@@ -916,18 +868,12 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
     let one = call("first", "old", Some(120));
     let first = reserve(&state, &one, deadline).await;
-    update.expected_revision = Some(snapshot.revision);
     update.operation_id = Some("switch".into());
     update.config.versions[0].version = "2".into();
     service.update_alias(&update).await.unwrap();
     service.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(
-        state
-            .service_member_by_environment("tenant", &old.environment_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .phase,
+        environment_phase(&state, &old).await,
         ServiceMemberPhase::Draining
     );
     assert!(matches!(
@@ -956,31 +902,16 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
     let pool = prod_pool(&state).await;
     assert_eq!(pool.physical_members(), 1);
     assert_eq!(
-        state
-            .service_member_by_environment("tenant", &old.environment_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .phase,
+        environment_phase(&state, &old).await,
         ServiceMemberPhase::Deleting
     );
     // The node comes back and removes the sandbox. The pool's next delete
     // sees NotFound, while the exact teardown proof is still pending.
-    let mut deleted = platform
-        .records
-        .lock()
-        .unwrap()
-        .remove(&old.environment_id)
-        .unwrap();
-    deleted.phase = EnvironmentPhase::Deleted;
+    let deleted = platform.take_deleted(&old.environment_id);
     service.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(prod_pool(&state).await.physical_members(), 1);
 
-    platform
-        .deleted
-        .lock()
-        .unwrap()
-        .insert(old.environment_id.clone(), deleted);
+    platform.confirm_deleted(deleted);
     service.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(prod_pool(&state).await.physical_members(), 0);
     service.reconcile_service_pools(&routes).await.unwrap();

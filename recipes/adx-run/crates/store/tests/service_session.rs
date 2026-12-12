@@ -1,12 +1,13 @@
 #![cfg(feature = "test-memory")]
+mod support;
 use adx_agent_core::{
     activator::{AliasUpdate, ServiceSelector},
     session::{Admission, AdmissionRequest, Receipt, SessionPhase, SessionScope},
     Protocol, TemplateDraft,
 };
 use adx_agent_store::{
-    AgentState, MemoryRepository, PoolIntent, RedisRepository, Repository, RuntimeFailureEvidence,
-    ServiceMember, ServiceMemberPhase,
+    AgentState, MemoryRepository, PoolIntent, Repository, RuntimeFailureEvidence, ServiceMember,
+    ServiceMemberPhase,
 };
 use serde_json::json;
 use std::sync::{
@@ -14,18 +15,7 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
-
-async fn allocate(
-    state: &AgentState,
-    alias: &adx_agent_core::activator::AliasSnapshot,
-    version: &str,
-) -> ServiceMember {
-    state
-        .reserve_service_member(&alias.config, &alias.revision, version, None)
-        .await
-        .unwrap()
-        .unwrap()
-}
+use support::{allocate, prod_scope, read_pool, redis_clients, shared_draft, LoseCommitReply};
 
 async fn saved_session(
     state: &AgentState,
@@ -49,13 +39,6 @@ async fn complete(state: &AgentState, request: &AdmissionRequest, receipt: &Rece
         .unwrap();
 }
 
-async fn read_pool(state: &AgentState, alias: &str) -> PoolIntent {
-    state
-        .service_pool("tenant", "chat", alias)
-        .await
-        .unwrap()
-        .unwrap()
-}
 async fn apply_pool(
     state: &AgentState,
     pool: PoolIntent,
@@ -70,6 +53,20 @@ async fn apply_pool(
         })
         .await
         .unwrap()
+}
+
+async fn mark_ready(state: &AgentState, member: &ServiceMember, runtime: &str) {
+    state
+        .observe_service_member(member, ServiceMemberPhase::Ready, Some(runtime))
+        .await
+        .unwrap();
+}
+
+async fn timed_pool(now: u64) -> (AgentState, Arc<AtomicU64>) {
+    let clock = Arc::new(AtomicU64::new(now));
+    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
+    ready_pool(&state, "tenant", "prod").await;
+    (state, clock)
 }
 
 async fn ready_pool(state: &AgentState, tenant: &str, alias: &str) {
@@ -96,11 +93,8 @@ async fn ready_pool(state: &AgentState, tenant: &str, alias: &str) {
     }))
     .unwrap();
     let alias = state.update_alias(&update).await.unwrap();
-    let member = allocate(state, &alias, "1").await;
-    state
-        .observe_service_member(&member, ServiceMemberPhase::Ready, Some("runtime"))
-        .await
-        .unwrap();
+    let member = allocate(state, &alias, "1").await.unwrap();
+    mark_ready(state, &member, "runtime").await;
 }
 
 fn request(
@@ -147,16 +141,7 @@ async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
     let one = request("tenant", "prod", "S1", "request-1", Some(120));
     let two = request("tenant", "prod", "S1", "request-2", Some(30));
     let deadline = adx_agent_core::unix_time_millis() + 10_000;
-    let (first, second) = tokio::join!(
-        a.try_admit_service(&one, deadline),
-        b.try_admit_service(&two, deadline)
-    );
-    let Admission::Reserved(first) = first.unwrap() else {
-        panic!("first request must reserve")
-    };
-    let Admission::Reserved(second) = second.unwrap() else {
-        panic!("second request must reserve")
-    };
+    let (first, second) = tokio::join!(reserve(&a, &one, deadline), reserve(&b, &two, deadline));
     assert_eq!(first.mapping, second.mapping);
     assert_ne!(first.admission_id, second.admission_id);
     let saved = saved_session(&a, &one).await;
@@ -185,26 +170,13 @@ async fn alias_sessions_share_a_mapping_and_isolate_scopes() {
 #[tokio::test]
 #[ignore = "requires ADX_AGENT_TEST_REDIS_URL for a disposable Redis"]
 async fn alias_sessions_with_two_independent_redis_clients() {
-    let url = std::env::var("ADX_AGENT_TEST_REDIS_URL").unwrap();
-    let namespace = format!("session-test-{}", uuid::Uuid::new_v4());
-    let a = Arc::new(
-        RedisRepository::connect(&url, &namespace, Duration::from_secs(3))
-            .await
-            .unwrap(),
-    );
-    let b = Arc::new(
-        RedisRepository::connect(&url, &namespace, Duration::from_secs(3))
-            .await
-            .unwrap(),
-    );
+    let (a, b) = redis_clients().await;
     test_concurrency(a, b).await;
 }
 
 #[tokio::test]
 async fn ttl_uses_latest_admission_and_store_time() {
-    let time = Arc::new(AtomicU64::new(1000));
-    let a = AgentState::new(Arc::new(MemoryRepository::with_clock(time.clone())));
-    ready_pool(&a, "tenant", "prod").await;
+    let (a, time) = timed_pool(1000).await;
     let one = request("tenant", "prod", "S1", "one", Some(120));
     let two = request("tenant", "prod", "S1", "two", Some(30));
     let deadline = 3_000_000;
@@ -235,9 +207,7 @@ async fn ttl_uses_latest_admission_and_store_time() {
 
 #[tokio::test]
 async fn idle_expiry_reopens_the_same_session_id_with_one_new_mapping() {
-    let time = Arc::new(AtomicU64::new(1000));
-    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(time.clone())));
-    ready_pool(&state, "tenant", "prod").await;
+    let (state, time) = timed_pool(1000).await;
     let original = request("tenant", "prod", "S1", "first", Some(1));
     let deadline = 10_000;
     let first = reserve(&state, &original, deadline).await;
@@ -247,15 +217,9 @@ async fn idle_expiry_reopens_the_same_session_id_with_one_new_mapping() {
     let one = request("tenant", "prod", "S1", "second", Some(1));
     let two = request("tenant", "prod", "S1", "third", Some(1));
     let (one, two) = tokio::join!(
-        state.try_admit_service(&one, deadline),
-        state.try_admit_service(&two, deadline)
+        reserve(&state, &one, deadline),
+        reserve(&state, &two, deadline)
     );
-    let Admission::Reserved(one) = one.unwrap() else {
-        panic!("reservation after idle expiry");
-    };
-    let Admission::Reserved(two) = two.unwrap() else {
-        panic!("parallel reservation after idle expiry");
-    };
     assert_eq!(one.mapping, two.mapping);
     assert_ne!(one.mapping.revision, first.mapping.revision);
 
@@ -350,13 +314,10 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
         paused.resume.notify_one();
     };
     let (next, ()) = tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::join!(admission.try_admit_service(&next, deadline), sweep)
+        tokio::join!(reserve(&admission, &next, deadline), sweep)
     })
     .await
     .unwrap();
-    let Admission::Reserved(next) = next.unwrap() else {
-        panic!("reservation after concurrent sweep");
-    };
     assert_ne!(next.mapping.revision, receipt.mapping.revision);
     assert!(matches!(
         state.try_admit_service(&original, deadline).await.unwrap(),
@@ -366,29 +327,24 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
 
 #[tokio::test]
 async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
-    let time = Arc::new(AtomicU64::new(10_000));
-    let a = AgentState::new(Arc::new(MemoryRepository::with_clock(time)));
-    ready_pool(&a, "tenant", "prod").await;
-    let mut receipts = Vec::new();
-    for index in 0..8 {
-        let request = request("tenant", "prod", "S1", &format!("slot-{index}"), Some(120));
-        let receipt = reserve(&a, &request, 100_000).await;
-        receipts.push((request, receipt));
+    let (a, _) = timed_pool(10_000).await;
+    let slot = |i: usize| request("tenant", "prod", "S1", &format!("slot-{i}"), Some(120));
+    let original = slot(0);
+    let receipt = reserve(&a, &original, 100_000).await;
+    for i in 1..8 {
+        reserve(&a, &slot(i), 100_000).await;
     }
     let ninth = request("tenant", "prod", "S1", "ninth", Some(0));
     let other = request("tenant", "prod", "S2", "other", Some(0));
-    assert!(matches!(
-        a.try_admit_service(&ninth, 100_000).await.unwrap(),
-        Admission::Full { until: 12000 }
-    ));
-    assert!(matches!(
-        a.try_admit_service(&other, 100_000).await.unwrap(),
-        Admission::Full { until: 12000 }
-    ));
+    for r in [&ninth, &other] {
+        assert!(matches!(
+            a.try_admit_service(r, 100_000).await.unwrap(),
+            Admission::Full { until: 12000 }
+        ));
+    }
     assert!(a.session(&other.scope).await.unwrap().is_none());
     assert_eq!(saved_session(&a, &ninth).await.effective_ttl_seconds, 120);
-    let (one, receipt) = &receipts[0];
-    let member = member_for(&a, receipt).await;
+    let member = member_for(&a, &receipt).await;
     a.observe_service_member(&member, ServiceMemberPhase::Draining, Some("runtime"))
         .await
         .unwrap();
@@ -396,46 +352,37 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
         a.try_admit_service(&other, 100_000).await.unwrap(),
         Admission::Full { .. }
     ));
-    complete(&a, one, receipt).await;
-    assert!(matches!(
-        a.try_admit_service(&ninth, 100_000).await.unwrap(),
-        Admission::Reserved(_)
-    ));
+    complete(&a, &original, &receipt).await;
+    reserve(&a, &ninth, 100_000).await;
 }
 
 #[tokio::test]
 async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
     use adx_agent_core::session::{ReceiptUpdate, ReceiptUpdateKind};
-    let time = Arc::new(AtomicU64::new(1000));
-    let a = AgentState::new(Arc::new(MemoryRepository::with_clock(time.clone())));
-    ready_pool(&a, "tenant", "prod").await;
+    let (a, time) = timed_pool(1000).await;
     let one = request("tenant", "prod", "reserve", "one", Some(0));
     let two = request("tenant", "prod", "forward", "two", Some(0));
     let first = reserve(&a, &one, 200_000).await;
     let second = reserve(&a, &two, 200_000).await;
-    let update = ReceiptUpdate {
-        request: two.clone(),
-        admission_id: second.admission_id.clone(),
+    let forwarding = |request: &AdmissionRequest, receipt: &Receipt| ReceiptUpdate {
+        request: request.clone(),
+        admission_id: receipt.admission_id.clone(),
         kind: ReceiptUpdateKind::Forwarding,
     };
-    a.transition_receipt(&update, 200_000).await.unwrap();
+    a.transition_receipt(&forwarding(&two, &second), 200_000)
+        .await
+        .unwrap();
     let member = member_for(&a, &second).await;
     time.store(20_000, Ordering::SeqCst);
     a.sweep_service_activity(&member).await.unwrap();
     assert_eq!(saved_session(&a, &one).await.phase, SessionPhase::Closed);
     assert_eq!(saved_session(&a, &two).await.in_flight, 1);
-    assert!(a
-        .transition_receipt(
-            &ReceiptUpdate {
-                request: one,
-                admission_id: first.admission_id,
-                kind: ReceiptUpdateKind::Forwarding,
-            },
-            200_000
-        )
-        .await
-        .is_err());
-    assert!(a.transition_receipt(&update, 200_000).await.is_err());
+    for (request, receipt) in [(&one, &first), (&two, &second)] {
+        assert!(a
+            .transition_receipt(&forwarding(request, receipt), 200_000)
+            .await
+            .is_err());
+    }
     assert_eq!(member_for(&a, &second).await.running_requests, 1);
 }
 
@@ -444,48 +391,26 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
     let state = AgentState::new(Arc::new(MemoryRepository::with_clock(Arc::new(
         AtomicU64::new(10000),
     ))));
-    let draft = |timeout| {
-        serde_json::from_value::<TemplateDraft>(json!({
-            "name":"chat", "image":"chat:1", "isolation_runtime":"runc",
-            "resources":{"cpu_millis":1000,"memory_mib":512},
-            "shared_service":true, "service":[{"protocol":"http","port":8080}],
-            "admission_wait_timeout_ms":timeout,
-            "readiness_probe":{"http_get":{"port":8080,"path":"/ready"}}
-        }))
-        .unwrap()
-    };
-    state.publish("tenant", &draft(5000)).await.unwrap();
+    state.publish("tenant", &shared_draft(5000)).await.unwrap();
     ready_pool(&state, "tenant", "prod").await;
-    state.publish("tenant", &draft(3000)).await.unwrap();
+    state.publish("tenant", &shared_draft(3000)).await.unwrap();
     let bound = request("tenant", "prod", "old", "old-0", None);
     let deadline = adx_agent_core::unix_time_millis() + 30_000;
     let previous = reserve(&state, &bound, deadline).await;
     for index in 1..8 {
         let addition = request("tenant", "prod", "old", &format!("old-{index}"), None);
-        assert!(matches!(
-            state.try_admit_service(&addition, deadline).await.unwrap(),
-            Admission::Reserved(_)
-        ));
+        reserve(&state, &addition, deadline).await;
     }
-    let pool = read_pool(&state, "prod").await;
-    let mut update = AliasUpdate {
-        config: pool.config,
-        expected_revision: Some(pool.alias_revision),
-        service_pool: Some(pool.policy),
-        operation_id: Some("switch".into()),
-    };
-    update.config.versions =
+    let mut pool = read_pool(&state, "prod").await;
+    pool.config.versions =
         serde_json::from_value(json!([{"version":"1","weight":0},{"version":"2","weight":1}]))
             .unwrap();
-    update.service_pool.as_mut().unwrap().max_replicas = 2;
-    let alias = state.update_alias(&update).await.unwrap();
+    pool.policy.max_replicas = 2;
+    let alias = apply_pool(&state, pool, "switch").await;
     let old = member_for(&state, &previous).await;
     state.set_service_member_draining(&old, true).await.unwrap();
-    let replacement = allocate(&state, &alias, "2").await;
-    state
-        .observe_service_member(&replacement, ServiceMemberPhase::Ready, Some("runtime2"))
-        .await
-        .unwrap();
+    let replacement = allocate(&state, &alias, "2").await.unwrap();
+    mark_ready(&state, &replacement, "runtime2").await;
     for index in 0..8 {
         let addition = request("tenant", "prod", "new", &format!("new-{index}"), None);
         let new = reserve(&state, &addition, deadline).await;
@@ -506,46 +431,12 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
     }
 }
 
-struct LostAdmissionReply {
-    inner: Arc<MemoryRepository>,
-    armed: std::sync::atomic::AtomicBool,
-}
-
-#[async_trait::async_trait]
-impl Repository for LostAdmissionReply {
-    async fn get(
-        &self,
-        key: &adx_agent_store::Key,
-    ) -> adx_agent_store::Result<Option<adx_agent_store::Record>> {
-        self.inner.get(key).await
-    }
-
-    async fn commit(&self, tx: &adx_agent_store::Transaction) -> adx_agent_store::Result<bool> {
-        let applied = self.inner.commit(tx).await?;
-        if applied && self.armed.swap(false, Ordering::SeqCst) {
-            return Err(adx_agent_store::Error::OutcomeUnknown(
-                "lost admission response".into(),
-            ));
-        }
-        Ok(applied)
-    }
-
-    async fn page(
-        &self,
-        index: &adx_agent_store::Index,
-        cursor: Option<&str>,
-        limit: usize,
-    ) -> adx_agent_store::Result<Vec<(String, adx_agent_store::Record)>> {
-        self.inner.page(index, cursor, limit).await
-    }
-}
-
 #[tokio::test]
 async fn unknown_admission_uses_exact_receipt_and_does_not_reapply_a_retry() {
     let store = Arc::new(MemoryRepository::default());
-    let first = Arc::new(LostAdmissionReply {
+    let first = Arc::new(LoseCommitReply {
         inner: store.clone(),
-        armed: std::sync::atomic::AtomicBool::new(false),
+        armed: Default::default(),
     });
     let a = AgentState::new(first.clone());
     let b = AgentState::new(store);
@@ -574,9 +465,7 @@ async fn unknown_admission_uses_exact_receipt_and_does_not_reapply_a_retry() {
 
 #[tokio::test]
 async fn waiting_sessions_are_live_deduplicated_scoped_and_never_count_pinned_traffic() {
-    let time = Arc::new(AtomicU64::new(10_000));
-    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(time.clone())));
-    ready_pool(&state, "tenant", "prod").await;
+    let (state, time) = timed_pool(10_000).await;
     for n in 0..8 {
         let r = request("tenant", "prod", "hot", &n.to_string(), None);
         reserve(&state, &r, 100_000).await;
@@ -595,10 +484,7 @@ async fn waiting_sessions_are_live_deduplicated_scoped_and_never_count_pinned_tr
 }
 #[tokio::test]
 async fn authorized_recovery_checks_original_execution_before_rebuilding_affinity() {
-    use adx_agent_core::{
-        activator::AliasRequest,
-        service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
-    };
+    use adx_agent_core::service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind};
     let a = AgentState::new(Arc::new(MemoryRepository::default()));
     ready_pool(&a, "tenant", "prod").await;
     let one = request("tenant", "prod", "pinned", "one", Some(120));
@@ -616,11 +502,7 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
         saved_session(&a, &one).await.phase,
         SessionPhase::RecoveryRequired
     );
-    let scope = AliasRequest {
-        tenant: "tenant".into(),
-        template: "chat".into(),
-        alias: "prod".into(),
-    };
+    let scope = prod_scope();
     let recover = PoolCommand {
         scope: scope.clone(),
         operation_id: "recover".into(),
@@ -631,9 +513,7 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
     };
     assert!(a.command_service_pool(&recover).await.is_err());
     let unknown = member_for(&a, &first).await;
-    a.observe_service_member(&unknown, ServiceMemberPhase::Ready, Some("runtime"))
-        .await
-        .unwrap();
+    mark_ready(&a, &unknown, "runtime").await;
     a.command_service_pool(&recover).await.unwrap();
     assert_eq!(saved_session(&a, &one).await.mapping, first.mapping);
 
@@ -649,10 +529,8 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
     })
     .await
     .unwrap();
-    let replacement = allocate(&a, &alias, "1").await;
-    a.observe_service_member(&replacement, ServiceMemberPhase::Ready, Some("runtime2"))
-        .await
-        .unwrap();
+    let replacement = allocate(&a, &alias, "1").await.unwrap();
+    mark_ready(&a, &replacement, "runtime2").await;
     a.mark_service_runtime_failed(&old, RuntimeFailureEvidence::RuntimeStopped)
         .await
         .unwrap();
@@ -670,13 +548,12 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
     assert_eq!(saved.mapping, rebound.mapping);
     assert_eq!(saved.in_flight, 0);
     let rebuild = PoolCommand {
-        scope: scope.clone(),
         operation_id: "rebuild".into(),
-        expected_revision: first.mapping.revision.clone(),
         action: PoolAction::Rebuild {
             session_id: "pinned".into(),
             accept_context_loss: true,
         },
+        ..recover
     };
     let updated = a.command_service_pool(&rebuild).await.unwrap();
     assert_ne!(updated.revision, first.mapping.revision);
@@ -743,16 +620,10 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
     assert_ne!(one.unwrap(), two.unwrap());
     assert_eq!(get().await.target_by_version["1"], 3);
     for i in 0..3 {
-        let m = allocate(&a, &alias, "1").await;
-        a.observe_service_member(&m, ServiceMemberPhase::Ready, Some(&format!("runtime{i}")))
-            .await
-            .unwrap();
+        let m = allocate(&a, &alias, "1").await.unwrap();
+        mark_ready(&a, &m, &format!("runtime{i}")).await;
     }
-    assert!(a
-        .reserve_service_member(&alias.config, &alias.revision, "1", None)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(allocate(&a, &alias, "1").await.is_none());
     let r = request("tenant", "cold", "0", "r", None);
     let receipt = reserve(&a, &r, 100_000).await;
     complete(&a, &r, &receipt).await;
@@ -808,10 +679,8 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
     config.policy.max_replicas = 2;
     config.policy.reserved_replicas = 2;
     let alias = apply_pool(&a, config, "replace").await;
-    let next = allocate(&a, &alias, "1").await;
-    a.observe_service_member(&next, ServiceMemberPhase::Ready, Some("new-runtime"))
-        .await
-        .unwrap();
+    let next = allocate(&a, &alias, "1").await.unwrap();
+    mark_ready(&a, &next, "new-runtime").await;
     let new = reserve(&a, &r, deadline).await;
     assert_eq!(new.attempt, 2);
     assert_eq!(new.mapping.runtime_id, "new-runtime");
@@ -824,9 +693,7 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
 
 #[tokio::test]
 async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reservations() {
-    let clock = Arc::new(AtomicU64::new(10_000));
-    let a = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
-    ready_pool(&a, "tenant", "prod").await;
+    let (a, clock) = timed_pool(10_000).await;
     let mut initial = read_pool(&a, "prod").await;
     initial.policy.target_concurrency = 4;
     initial.policy.max_replicas = 6;
@@ -835,10 +702,7 @@ async fn bursts_merge_without_sliding_the_window_and_cancel_undispatched_reserva
     let input = |k: usize| request("tenant", "prod", &format!("S{k}"), "first", None);
     for n in 0..4 {
         let r = request("tenant", "prod", "hot", &n.to_string(), None);
-        assert!(matches!(
-            a.try_admit_service(&r, 100_000).await.unwrap(),
-            Admission::Reserved(_)
-        ));
+        reserve(&a, &r, 100_000).await;
     }
     for (time, ids) in [(10000, 0..1), (10200, 1..5), (10250, 5..9)] {
         clock.store(time, Ordering::SeqCst);
@@ -881,7 +745,7 @@ async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page()
     pool.policy.max_replicas = 131;
     let alias = apply_pool(&state, pool, "large").await;
     for _ in 1..130 {
-        allocate(&state, &alias, "1").await;
+        allocate(&state, &alias, "1").await.unwrap();
     }
     state.plan_service_capacity(&get().await).await.unwrap();
     let p = get().await;
@@ -891,9 +755,7 @@ async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page()
 
 #[tokio::test]
 async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts() {
-    let clock = Arc::new(AtomicU64::new(10_000));
-    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
-    ready_pool(&state, "tenant", "prod").await;
+    let (state, clock) = timed_pool(10_000).await;
     let get = || read_pool(&state, "prod");
     let mut pool = get().await;
     pool.policy.reserved_replicas = 5;
@@ -901,12 +763,9 @@ async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts
     pool.policy.target_concurrency = 1;
     let alias = apply_pool(&state, pool, "slow").await;
     for i in 1..5 {
-        let m = allocate(&state, &alias, "1").await;
+        let m = allocate(&state, &alias, "1").await.unwrap();
         clock.fetch_add(3000, Ordering::SeqCst);
-        state
-            .observe_service_member(&m, ServiceMemberPhase::Ready, Some(&format!("runtime{i}")))
-            .await
-            .unwrap();
+        mark_ready(&state, &m, &format!("runtime{i}")).await;
     }
     for i in 0..6 {
         let r = request("tenant", "prod", &format!("s{i}"), "req", None);
@@ -922,13 +781,8 @@ async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts
 
 #[tokio::test]
 async fn zero_targets_complete_and_pinned_waiters_do_not_hide_other_members() {
-    use adx_agent_core::{
-        activator::AliasRequest,
-        service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
-    };
-    let clock = Arc::new(AtomicU64::new(10_000));
-    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock)));
-    ready_pool(&state, "tenant", "prod").await;
+    use adx_agent_core::service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind};
+    let (state, _) = timed_pool(10_000).await;
     let get = || read_pool(&state, "prod");
     let mut pool = get().await;
     let draft = state
@@ -950,11 +804,7 @@ async fn zero_targets_complete_and_pinned_waiters_do_not_hide_other_members() {
     pool.policy.max_replicas = 3;
     pool.policy.target_concurrency = 1;
     let alias = apply_pool(&state, pool, "split").await;
-    let scope = AliasRequest {
-        tenant: "tenant".into(),
-        template: "chat".into(),
-        alias: "prod".into(),
-    };
+    let scope = prod_scope();
     for target in [1, 2] {
         let operation_id = format!("scale-{target}");
         state
@@ -980,11 +830,8 @@ async fn zero_targets_complete_and_pinned_waiters_do_not_hide_other_members() {
             assert_eq!(op["operation"]["status"], "complete");
         }
     }
-    let m = allocate(&state, &alias, "1").await;
-    state
-        .observe_service_member(&m, ServiceMemberPhase::Ready, Some("second"))
-        .await
-        .unwrap();
+    let m = allocate(&state, &alias, "1").await.unwrap();
+    mark_ready(&state, &m, "second").await;
     let members = state
         .service_members(&alias.config, None, 10)
         .await
@@ -1015,15 +862,12 @@ async fn zero_targets_complete_and_pinned_waiters_do_not_hide_other_members() {
 
 #[tokio::test]
 async fn waiting_is_scoped_and_only_the_next_request_retries() {
-    let clock = Arc::new(AtomicU64::new(10000));
-    let state = AgentState::new(Arc::new(MemoryRepository::with_clock(clock.clone())));
-    ready_pool(&state, "tenant", "prod").await;
+    let (state, clock) = timed_pool(10000).await;
     let mut changes = state.pool_changes();
-    let mut holders = Vec::new();
-    for n in 0..8 {
-        let r = request("tenant", "prod", "active", &n.to_string(), None);
-        let receipt = reserve(&state, &r, 30000).await;
-        holders.push(receipt);
+    let holder = |n: usize| request("tenant", "prod", "active", &n.to_string(), None);
+    let held = reserve(&state, &holder(0), 30000).await;
+    for n in 1..8 {
+        reserve(&state, &holder(n), 30000).await;
     }
     let first = request("tenant", "prod", "new", "first", None);
     let second = request("tenant", "prod", "new", "second", None);
@@ -1039,8 +883,7 @@ async fn waiting_is_scoped_and_only_the_next_request_retries() {
     let b = state.wait_for_slot(&second);
     tokio::pin!(a, b);
     tokio::select! {_=&mut a=>panic!(),_=&mut b=>panic!(),_=tokio::task::yield_now()=>{}}
-    let r = &holders[0];
-    complete(&state, &r.request, r).await;
+    complete(&state, &held.request, &held).await;
     tokio::time::timeout(Duration::from_millis(500), a)
         .await
         .unwrap();
@@ -1048,10 +891,7 @@ async fn waiting_is_scoped_and_only_the_next_request_retries() {
         .await
         .is_err());
     clock.store(10100, Ordering::SeqCst);
-    assert!(matches!(
-        state.try_admit_service(&first, 30000).await.unwrap(),
-        Admission::Reserved(_)
-    ));
+    reserve(&state, &first, 30000).await;
     assert!(matches!(
         state.try_admit_service(&second, 30000).await.unwrap(),
         Admission::Full { until: 12000 }

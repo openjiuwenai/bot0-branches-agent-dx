@@ -2183,45 +2183,33 @@ async fn alias_writes_use_ingress_authentication_and_revision() {
     assert_eq!(response.status(), StatusCode::OK);
     json(response).await;
     let path = "/api/agent/v2/templates/agent/aliases/production";
+    let mut put = async |token: &str, body, expected| {
+        let response = client
+            .send_request(request("PUT", path, token, "trace", body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        response
+    };
     let body = serde_json::json!({"seed":"stable","versions":[{"version":"1","weight":1}]});
-    let response = client
-        .send_request(request("PUT", path, "invalid", "trace", body.clone()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let response = put("invalid", body.clone(), StatusCode::UNAUTHORIZED).await;
     response.collect().await.unwrap();
     assert!(state
         .alias("tenant", "agent", "production")
         .await
         .unwrap()
         .is_none());
-    let response = client
-        .send_request(request("PUT", path, "tenant", "trace", body.clone()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = put("tenant", body.clone(), StatusCode::OK).await;
     let created = json(response).await;
     assert_eq!(created["alias"]["config"]["tenant"], "tenant");
-    let response = client
-        .send_request(request("PUT", path, "tenant", "trace", body.clone()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let response = put("tenant", body.clone(), StatusCode::CONFLICT).await;
     json(response).await;
     let mut update = body.clone();
     update["expected_revision"] = created["alias"]["revision"].clone();
     update["versions"][0]["weight"] = serde_json::json!(3);
-    let response = client
-        .send_request(request("PUT", path, "tenant", "trace", update))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = put("tenant", update, StatusCode::OK).await;
     json(response).await;
-    let response = client
-        .send_request(request("PUT", path, "other", "trace", body))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = put("other", body, StatusCode::BAD_REQUEST).await;
     json(response).await;
     assert!(state
         .alias("other", "agent", "production")
