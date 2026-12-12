@@ -17,9 +17,7 @@ pub struct ServicePoolPolicy {
 
 impl ServicePoolPolicy {
     pub fn floor(&self, versions: &[VersionWeight]) -> Result<u32, String> {
-        let positive = u32::try_from(versions.iter().filter(|entry| entry.weight != 0).count())
-            .map_err(|_| "too many active versions")?;
-        if positive == 0 {
+        if !versions.iter().any(|entry| entry.weight != 0) {
             return Err("a shared alias requires an active version".into());
         }
         if self.max_replicas == 0 {

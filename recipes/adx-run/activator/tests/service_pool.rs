@@ -7,7 +7,7 @@ use adx_agent_core::{
     session::{AdmissionRequest, SessionScope},
     Protocol, TemplateDraft,
 };
-use adx_agent_store::{AgentState, MemoryRepository, ServiceMemberPhase};
+use adx_agent_store::{AgentState, MemoryRepository, ServiceMember, ServiceMemberPhase};
 use serde_json::json;
 use std::{
     collections::BTreeMap,
@@ -150,7 +150,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     use adx_agent_core::{
         activator::AliasRequest,
         service_pool::{PoolAction, PoolCommand, PoolQuery, PoolQueryKind},
-        session::{Admission, ReceiptUpdate, ReceiptUpdateKind},
+        session::{ReceiptUpdate, ReceiptUpdateKind},
     };
     let state = AgentState::new(Arc::new(MemoryRepository::default()));
     let platform = Arc::new(Platform::default());
@@ -161,12 +161,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     let update = alias("prod", 1);
     service.update_alias(&update).await.unwrap();
     service.reconcile_service_pools(&routes).await.unwrap();
-    let member = state
-        .service_members(&update.config, None, 10)
-        .await
-        .unwrap()
-        .remove(0)
-        .1;
+    let member = first_member(&state, &update).await;
     let id = &member.environment_id;
     let mut record = {
         let mut records = platform.records.lock().unwrap();
@@ -183,10 +178,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     service.reconcile_service_pools(&routes).await.unwrap();
     let request = call("request", "one", Some(0));
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
-    let Admission::Reserved(receipt) = state.try_admit_service(&request, deadline).await.unwrap()
-    else {
-        panic!("expected reservation")
-    };
+    let receipt = reserve(&state, &request, deadline).await;
     for kind in [ReceiptUpdateKind::Forwarding, ReceiptUpdateKind::Suspect] {
         state
             .transition_receipt(
@@ -205,11 +197,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
         template: "chat".into(),
         alias: "prod".into(),
     };
-    let pool = state
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = prod_pool(&state).await;
     let retire = state
         .command_service_pool(&PoolCommand {
             scope: scope.clone(),
@@ -231,11 +219,8 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     platform.records.lock().unwrap().remove(id);
     service.reconcile_service_pools(&routes).await.unwrap();
     assert!(
-        !state
-            .service_member_by_binding(&member.binding)
+        !current_member(&state, &member.binding)
             .await
-            .unwrap()
-            .unwrap()
             .old_runtime_terminated
     );
 
@@ -278,11 +263,7 @@ async fn retire_after_runtime_stops(replaced: bool, legacy: bool) {
     record.runtime_id = runtime_id.clone();
     platform.deleted.lock().unwrap().insert(id.clone(), record);
     service.reconcile_service_pools(&routes).await.unwrap();
-    let stopped = state
-        .service_member_by_binding(&member.binding)
-        .await
-        .unwrap()
-        .unwrap();
+    let stopped = current_member(&state, &member.binding).await;
     assert!(stopped.runtime_teardown_confirmed);
     assert!(!stopped.old_runtime_terminated);
     if legacy {
@@ -364,6 +345,54 @@ impl RouteReadiness for Routes {
             .get(environment)
             .is_some_and(|id| id == runtime))
     }
+}
+
+async fn first_member(state: &AgentState, update: &AliasUpdate) -> ServiceMember {
+    state
+        .service_members(&update.config, None, 10)
+        .await
+        .unwrap()
+        .remove(0)
+        .1
+}
+
+async fn current_member(state: &AgentState, binding: &adx_agent_core::Scope) -> ServiceMember {
+    state
+        .service_member_by_binding(binding)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn prod_pool(state: &AgentState) -> adx_agent_store::PoolIntent {
+    state
+        .service_pool("tenant", "chat", "prod")
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn reserve(
+    state: &AgentState,
+    request: &AdmissionRequest,
+    deadline: u64,
+) -> adx_agent_core::session::Receipt {
+    match state.try_admit_service(request, deadline).await.unwrap() {
+        adx_agent_core::session::Admission::Reserved(receipt) => receipt,
+        other => panic!(
+            "expected reservation for {}, got {other:?}",
+            request.request_id
+        ),
+    }
+}
+
+fn route_member(platform: &Platform, routes: &Routes, id: &str) -> String {
+    let mut records = platform.records.lock().unwrap();
+    let running = records.get_mut(id).unwrap();
+    running.ready = true;
+    let runtime = running.runtime_id.clone().unwrap();
+    routes.0.lock().unwrap().insert(id.into(), runtime.clone());
+    runtime
 }
 
 fn call(id: &str, session: &str, ttl: Option<u32>) -> AdmissionRequest {
@@ -457,12 +486,7 @@ async fn pool_reuses_stable_id_and_waits_for_its_exact_gateway_route() {
     a.reconcile_service_pools(&routes).await.unwrap();
     for member in &members {
         assert_eq!(
-            state
-                .service_member_by_binding(&member.binding)
-                .await
-                .unwrap()
-                .unwrap()
-                .phase,
+            current_member(&state, &member.binding).await.phase,
             ServiceMemberPhase::Unknown
         );
         routes
@@ -474,12 +498,7 @@ async fn pool_reuses_stable_id_and_waits_for_its_exact_gateway_route() {
     b.reconcile_service_pools(&routes).await.unwrap();
     for member in &members {
         assert_eq!(
-            state
-                .service_member_by_binding(&member.binding)
-                .await
-                .unwrap()
-                .unwrap()
-                .phase,
+            current_member(&state, &member.binding).await.phase,
             ServiceMemberPhase::Unknown
         );
         routes.0.lock().unwrap().insert(
@@ -490,12 +509,7 @@ async fn pool_reuses_stable_id_and_waits_for_its_exact_gateway_route() {
     a.reconcile_service_pools(&routes).await.unwrap();
     for member in &members {
         assert_eq!(
-            state
-                .service_member_by_binding(&member.binding)
-                .await
-                .unwrap()
-                .unwrap()
-                .phase,
+            current_member(&state, &member.binding).await.phase,
             ServiceMemberPhase::Ready
         );
     }
@@ -509,12 +523,7 @@ async fn pool_reuses_stable_id_and_waits_for_its_exact_gateway_route() {
         .phase = EnvironmentPhase::Failed;
     b.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(
-        state
-            .service_member_by_binding(&member.binding)
-            .await
-            .unwrap()
-            .unwrap()
-            .phase,
+        current_member(&state, &member.binding).await.phase,
         ServiceMemberPhase::Failed
     );
     assert_eq!(platform.attempts.lock().unwrap().len(), 3);
@@ -558,10 +567,7 @@ async fn saturated_admission_keeps_its_budget_and_wakes_for_a_released_slot() {
     let mut admitted = Vec::new();
     for index in 0..8 {
         let request = request(format!("admitted-{index}"));
-        let Admission::Reserved(receipt) = state.try_admit_service(&request, 10_000).await.unwrap()
-        else {
-            panic!("expected reserved position")
-        };
+        let receipt = reserve(&state, &request, 10_000).await;
         admitted.push((request, receipt));
     }
     let wait = |req: AdmissionRequest| {
@@ -645,12 +651,7 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
         .omit_runtime_on_create
         .store(!observed_runtime, Ordering::SeqCst);
     service.reconcile_service_pools(&routes).await.unwrap();
-    let old = state
-        .service_members(&update.config, None, 10)
-        .await
-        .unwrap()
-        .remove(0)
-        .1;
+    let old = first_member(&state, &update).await;
     assert_eq!(old.phase, ServiceMemberPhase::Starting);
     assert_eq!(old.runtime_id.is_some(), observed_runtime);
     assert!(!old.runtime_deletion_retained);
@@ -732,25 +733,10 @@ async fn failed_startup_releases_the_only_slot(observed_runtime: bool) {
         .unwrap()
         .is_none());
     service.reconcile_service_pools(&routes).await.unwrap();
-    let new = state
-        .service_members(&update.config, None, 10)
-        .await
-        .unwrap()
-        .remove(0)
-        .1;
+    let new = first_member(&state, &update).await;
     assert_eq!(new.binding.template_ref.name(), "2");
     assert_ne!(new.environment_id, old.environment_id);
-    let runtime = {
-        let mut records = platform.records.lock().unwrap();
-        let running = records.get_mut(&new.environment_id).unwrap();
-        running.ready = true;
-        running.runtime_id.clone().unwrap()
-    };
-    routes
-        .0
-        .lock()
-        .unwrap()
-        .insert(new.environment_id.clone(), runtime);
+    route_member(&platform, &routes, &new.environment_id);
     service.reconcile_service_pools(&routes).await.unwrap();
     assert_eq!(
         state
@@ -785,19 +771,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
 
     let members = || state.service_members(&update.config, None, 10);
     let old = members().await.unwrap().remove(0).1;
-    let runtime = format!("runtime-{}", old.environment_id);
-    platform
-        .records
-        .lock()
-        .unwrap()
-        .get_mut(&old.environment_id)
-        .unwrap()
-        .ready = true;
-    routes
-        .0
-        .lock()
-        .unwrap()
-        .insert(old.environment_id.clone(), runtime.clone());
+    route_member(&platform, &routes, &old.environment_id);
     for _ in 0..2 {
         service.reconcile_service_pools(&routes).await.unwrap();
     }
@@ -807,19 +781,10 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     );
     let request = call("original", "still-within-ttl", Some(600));
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
-    let Admission::Reserved(receipt) = state.try_admit_service(&request, deadline).await.unwrap()
-    else {
-        panic!("expected the original request to be reserved");
-    };
+    let receipt = reserve(&state, &request, deadline).await;
     let mut idle_request = request.clone();
     idle_request.scope.session = "idle-session".into();
-    let Admission::Reserved(idle_receipt) = state
-        .try_admit_service(&idle_request, deadline)
-        .await
-        .unwrap()
-    else {
-        panic!("expected the idle session's request to be reserved");
-    };
+    let idle_receipt = reserve(&state, &idle_request, deadline).await;
     state
         .complete_service_request(&idle_request, &idle_receipt.admission_id)
         .await
@@ -872,11 +837,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     assert_eq!(detached.mapping, receipt.mapping);
     assert_eq!(detached.in_flight, 0);
     assert!(detached.idle_deadline_unix_ms.unwrap() > deadline);
-    let pool = state
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = prod_pool(&state).await;
     assert_eq!(pool.target_by_version, pool.allocated_by_version);
     assert_eq!(pool.physical_members(), 1);
     assert_eq!(pool.draining_by_version.values().sum::<u32>(), 0);
@@ -892,19 +853,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     ));
     assert!(state.cancel_wait(&idle_request).await.unwrap());
     let replacement = &current[0].1;
-    let replacement_runtime = format!("runtime-{}", replacement.environment_id);
-    platform
-        .records
-        .lock()
-        .unwrap()
-        .get_mut(&replacement.environment_id)
-        .unwrap()
-        .ready = true;
-    routes
-        .0
-        .lock()
-        .unwrap()
-        .insert(replacement.environment_id.clone(), replacement_runtime);
+    route_member(&platform, &routes, &replacement.environment_id);
     for _ in 0..2 {
         service.reconcile_service_pools(&routes).await.unwrap();
     }
@@ -941,13 +890,7 @@ async fn confirmed_failed_member_is_replaced_at_unchanged_target() {
     assert!(state.session(&idle_request.scope).await.unwrap().is_some());
     clock.store(original_cutoff, Ordering::SeqCst);
     assert!(state.session(&idle_request.scope).await.unwrap().is_none());
-    let Admission::Reserved(new) = state
-        .try_admit_service(&idle_request, original_cutoff + 10_000)
-        .await
-        .unwrap()
-    else {
-        panic!("expired session ID must get a fresh affinity");
-    };
+    let new = reserve(&state, &idle_request, original_cutoff + 10_000).await;
     assert_eq!(new.mapping.environment_id, replacement.environment_id);
     assert_ne!(new.mapping.revision, idle_receipt.mapping.revision);
 }
@@ -966,32 +909,13 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
     update.service_pool.as_mut().unwrap().max_replicas = 1;
     let snapshot = service.update_alias(&update).await.unwrap();
     service.reconcile_service_pools(&routes).await.unwrap();
-    let old = state
-        .service_members(&update.config, None, 10)
-        .await
-        .unwrap()
-        .remove(0)
-        .1;
-    let old_runtime = format!("runtime-{}", old.environment_id);
-    platform
-        .records
-        .lock()
-        .unwrap()
-        .get_mut(&old.environment_id)
-        .unwrap()
-        .ready = true;
-    routes
-        .0
-        .lock()
-        .unwrap()
-        .insert(old.environment_id.clone(), old_runtime.clone());
+    let old = first_member(&state, &update).await;
+    let old_runtime = route_member(&platform, &routes, &old.environment_id);
     service.reconcile_service_pools(&routes).await.unwrap();
 
     let deadline = adx_agent_core::unix_time_millis() + 20_000;
     let one = call("first", "old", Some(120));
-    let Admission::Reserved(first) = state.try_admit_service(&one, deadline).await.unwrap() else {
-        panic!("first request")
-    };
+    let first = reserve(&state, &one, deadline).await;
     update.expected_revision = Some(snapshot.revision);
     update.operation_id = Some("switch".into());
     update.config.versions[0].version = "2".into();
@@ -1013,17 +937,11 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
             .unwrap(),
         Admission::Full { .. }
     ));
-    let switched = state
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let switched = prod_pool(&state).await;
     assert_eq!(switched.config.select("new").unwrap(), "2");
     assert_eq!(state.waiting_counts(&switched).await.unwrap(), (1, 0));
     let last = call("end", "old", Some(0));
-    let Admission::Reserved(end) = state.try_admit_service(&last, deadline).await.unwrap() else {
-        panic!("closing request")
-    };
+    let end = reserve(&state, &last, deadline).await;
     assert_eq!(end.mapping.runtime_id, old_runtime);
     state
         .complete_service_request(&one, &first.admission_id)
@@ -1035,11 +953,7 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
         .unwrap();
     platform.lose_delete_reply.store(true, Ordering::SeqCst);
     service.reconcile_service_pools(&routes).await.unwrap();
-    let pool = state
-        .service_pool("tenant", "chat", "prod")
-        .await
-        .unwrap()
-        .unwrap();
+    let pool = prod_pool(&state).await;
     assert_eq!(pool.physical_members(), 1);
     assert_eq!(
         state
@@ -1060,15 +974,7 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
         .unwrap();
     deleted.phase = EnvironmentPhase::Deleted;
     service.reconcile_service_pools(&routes).await.unwrap();
-    assert_eq!(
-        state
-            .service_pool("tenant", "chat", "prod")
-            .await
-            .unwrap()
-            .unwrap()
-            .physical_members(),
-        1
-    );
+    assert_eq!(prod_pool(&state).await.physical_members(), 1);
 
     platform
         .deleted
@@ -1076,22 +982,9 @@ async fn cutover_releases_capacity_after_restarted_node_confirms_old_runtime_del
         .unwrap()
         .insert(old.environment_id.clone(), deleted);
     service.reconcile_service_pools(&routes).await.unwrap();
-    assert_eq!(
-        state
-            .service_pool("tenant", "chat", "prod")
-            .await
-            .unwrap()
-            .unwrap()
-            .physical_members(),
-        0
-    );
+    assert_eq!(prod_pool(&state).await.physical_members(), 0);
     service.reconcile_service_pools(&routes).await.unwrap();
-    let new = state
-        .service_members(&update.config, None, 10)
-        .await
-        .unwrap()
-        .remove(0)
-        .1;
+    let new = first_member(&state, &update).await;
     assert_eq!(new.binding.template_ref.name(), "2");
     assert_ne!(new.environment_id, old.environment_id);
     assert_eq!(

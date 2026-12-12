@@ -266,32 +266,23 @@ fn agent_ingress_create_returns_rpc_failure_on_normal_worker_stack() {
                 else { panic!("expected fixture reservation") };
                 occupied.push((input, receipt));
             }
-            for (token, expected) in [
-                (None, hyper::StatusCode::UNAUTHORIZED),
-                (Some("Bearer test-user"), hyper::StatusCode::OK),
-                (Some("Bearer other-user"), hyper::StatusCode::OK),
+            let settings = "/api/agent/v2/ops/service-pool/settings";
+            let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
+            for (path, token, expected) in [
+                (settings, None, hyper::StatusCode::UNAUTHORIZED),
+                (settings, Some("Bearer test-user"), hyper::StatusCode::OK),
+                (settings, Some("Bearer other-user"), hyper::StatusCode::OK),
+                (pool_path, None, hyper::StatusCode::UNAUTHORIZED),
+                (pool_path, Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
+                (pool_path, Some("Bearer test-user"), hyper::StatusCode::OK),
             ] {
-                let mut request = hyper::Request::get("/api/agent/v2/ops/service-pool/settings").header("Host", "localhost");
+                let mut request = hyper::Request::get(path).header("Host", "localhost");
                 if let Some(value) = token {
                     request = request.header("X-ADX-AUTH", value);
                 }
                 let response = sender.send_request(request.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.unwrap();
                 assert_eq!(response.status(), expected);
                 let _ = http_body_util::BodyExt::collect(response.into_body()).await.unwrap();
-            }
-            let pool_path = "/api/agent/v2/templates/chat/aliases/prod/service-pool";
-            for (tenant_key, expected) in [
-                (None, hyper::StatusCode::UNAUTHORIZED),
-                (Some("Bearer other-user"), hyper::StatusCode::NOT_FOUND),
-                (Some("Bearer test-user"), hyper::StatusCode::OK),
-            ] {
-                let mut pool_request = hyper::Request::get(pool_path).header("Host", "localhost");
-                if let Some(token) = tenant_key {
-                    pool_request = pool_request.header("X-ADX-AUTH", token);
-                }
-                let pool_response = sender.send_request(pool_request.body(http_body_util::Full::new(bytes::Bytes::new())).unwrap()).await.unwrap();
-                assert_eq!(pool_response.status(), expected);
-                let _ = http_body_util::BodyExt::collect(pool_response.into_body()).await.unwrap();
             }
             let pool = state.service_pool("tenant", "chat", "prod").await.unwrap().unwrap();
             for (tenant_key, expected) in [

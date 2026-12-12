@@ -59,17 +59,22 @@ pub enum RuntimeFailureEvidence {
 }
 
 impl ServiceMember {
+    pub fn matches_binding(&self, binding: &AgentBinding) -> bool {
+        self.generation == binding.generation
+            && self.environment_id == binding.current.environment_id
+    }
+
+    pub(crate) fn ready_for_admission(&self) -> bool {
+        self.phase == ServiceMemberPhase::Ready && self.route_ready && self.runtime_id.is_some()
+    }
+
     pub(crate) fn free_slots(
         &self,
         limit: u32,
         pinned: &std::collections::BTreeMap<&str, u32>,
         now: u64,
     ) -> u32 {
-        if self.phase != ServiceMemberPhase::Ready
-            || !self.route_ready
-            || self.runtime_id.is_none()
-            || self.overloaded_until_ms.is_some_and(|t| t > now)
-        {
+        if !self.ready_for_admission() || self.overloaded_until_ms.is_some_and(|t| t > now) {
             return 0;
         }
         limit.saturating_sub(self.running_requests).saturating_sub(
@@ -123,16 +128,7 @@ fn environment_owner_key(tenant: &str, environment: &str) -> Result<Key> {
 
 fn binding_owner_key(scope: &Scope) -> Result<Key> {
     scope.validate().map_err(Error::Invalid)?;
-    Key::new(
-        "service-member-binding",
-        &[
-            &scope.tenant,
-            &scope.template,
-            scope.template_ref.kind(),
-            scope.template_ref.name(),
-            &scope.binding_id,
-        ],
-    )
+    crate::state::binding_record_key("service-member-binding", scope)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -149,10 +145,9 @@ impl AgentState {
         runtime_id: &str,
     ) -> Result<bool> {
         let member_key = saved.key()?;
-        let Some(member_record) = self.store.get(&member_key).await? else {
+        let Some((member_record, member)) = self.load::<ServiceMember>(&member_key).await? else {
             return Ok(false);
         };
-        let member: ServiceMember = member_record.decode()?;
         if member.generation != saved.generation
             || member.phase == ServiceMemberPhase::Deleting
             || member.runtime_id.as_deref() != Some(runtime_id)
@@ -186,22 +181,32 @@ impl AgentState {
             .await
     }
 
+    async fn page<T: serde::de::DeserializeOwned>(
+        &self,
+        index: Index,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, T)>> {
+        self.store
+            .page(&index, after, limit)
+            .await?
+            .into_iter()
+            .map(|(cursor, record)| Ok((cursor, record.decode()?)))
+            .collect()
+    }
+
     pub async fn service_runtime_retentions(
         &self,
         alias: &AliasConfig,
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, RuntimeDeletionRetention)>> {
-        self.store
-            .page(
-                &Index::service_runtime_retentions(&alias.tenant, &alias.template, &alias.alias),
-                after,
-                limit,
-            )
-            .await?
-            .into_iter()
-            .map(|(cursor, record)| Ok((cursor, record.decode()?)))
-            .collect()
+        self.page(
+            Index::service_runtime_retentions(&alias.tenant, &alias.template, &alias.alias),
+            after,
+            limit,
+        )
+        .await
     }
 
     pub async fn service_runtime_retention_releasable(
@@ -243,30 +248,28 @@ impl AgentState {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, PoolIntent)>> {
-        self.store
-            .page(&Index::service_pools(), after, limit)
-            .await?
-            .into_iter()
-            .map(|(cursor, record)| Ok((cursor, record.decode()?)))
-            .collect()
+        self.page(Index::service_pools(), after, limit).await
     }
 
     pub async fn observed_members(&self, pool: &PoolIntent) -> Result<Vec<ServiceMember>> {
-        let mut cursor = None;
+        self.member_snapshot(&pool.config, None).await
+    }
+
+    pub(crate) async fn member_snapshot(
+        &self,
+        c: &AliasConfig,
+        mut checks: Option<&mut Vec<Check>>,
+    ) -> Result<Vec<ServiceMember>> {
         let mut members = Vec::new();
-        loop {
-            let page = self
-                .service_members(&pool.config, cursor.as_deref(), 64)
-                .await?;
-            let more = page.len() == 64;
-            for (key, member) in page {
-                cursor = Some(key);
-                members.push(member);
+        let mut rows = self.scan(Index::service_members(&c.tenant, &c.template, &c.alias));
+        while let Some(row) = rows.next().await? {
+            let member: ServiceMember = row.decode()?;
+            if let Some(checks) = &mut checks {
+                checks.push(check(&member.key()?, &row));
             }
-            if !more {
-                return Ok(members);
-            }
+            members.push(member);
         }
+        Ok(members)
     }
 
     pub async fn service_members(
@@ -275,16 +278,12 @@ impl AgentState {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(String, ServiceMember)>> {
-        self.store
-            .page(
-                &Index::service_members(&alias.tenant, &alias.template, &alias.alias),
-                after,
-                limit,
-            )
-            .await?
-            .into_iter()
-            .map(|(cursor, record)| Ok((cursor, record.decode()?)))
-            .collect()
+        self.page(
+            Index::service_members(&alias.tenant, &alias.template, &alias.alias),
+            after,
+            limit,
+        )
+        .await
     }
 
     pub async fn service_member_by_binding(&self, scope: &Scope) -> Result<Option<ServiceMember>> {
@@ -302,22 +301,19 @@ impl AgentState {
     }
 
     async fn service_member_from_owner(&self, key: &Key) -> Result<Option<ServiceMember>> {
-        let Some(record) = self.store.get(key).await? else {
+        let Some((_, owner)) = self.load::<MemberOwner>(key).await? else {
             return Ok(None);
         };
-        let owner: MemberOwner = record.decode()?;
         let key = member_key(
             &owner.scope.tenant,
             &owner.scope.template,
             &owner.alias,
             &owner.scope.binding_id,
         )?;
-        let record = self
-            .store
-            .get(&key)
+        let (_, value) = self
+            .load::<ServiceMember>(&key)
             .await?
             .ok_or_else(|| Error::Corrupt("shared member ownership has no member".into()))?;
-        let value: ServiceMember = record.decode()?;
         if value.binding != owner.scope || value.alias != owner.alias {
             return Err(Error::Corrupt("shared member ownership mismatch".into()));
         }
@@ -352,10 +348,9 @@ impl AgentState {
     ) -> Result<()> {
         let key = saved.key()?;
         for _ in 0..limits::CAS_ATTEMPTS {
-            let Some(record) = self.store.get(&key).await? else {
+            let Some((record, mut member)) = self.load::<ServiceMember>(&key).await? else {
                 return Ok(());
             };
-            let mut member: ServiceMember = record.decode()?;
             if member.generation != saved.generation
                 || member.phase != saved.phase
                 || member.runtime_id != saved.runtime_id
@@ -375,16 +370,11 @@ impl AgentState {
                 let now = self.store.time_ms().await?;
                 member.ready_ms = Some(now);
                 let binding = &member.binding;
-                let pool_key = Key::new(
-                    "service-pool",
-                    &[&binding.tenant, &binding.template, &member.alias],
-                )?;
-                let row = self
-                    .store
-                    .get(&pool_key)
+                let pool_key = member.pool_key()?;
+                let (row, mut pool) = self
+                    .load::<PoolIntent>(&pool_key)
                     .await?
                     .ok_or_else(|| Error::Conflict("pool removed".into()))?;
-                let mut pool: PoolIntent = row.decode()?;
                 let history = pool
                     .control
                     .startup_ms
@@ -428,10 +418,9 @@ impl AgentState {
         let key = saved.key()?;
         let binding_key = binding_key(&saved.binding)?;
         for _ in 0..limits::CAS_ATTEMPTS {
-            let Some(record) = self.store.get(&key).await? else {
+            let Some((record, mut member)) = self.load::<ServiceMember>(&key).await? else {
                 return Ok(false);
             };
-            let mut member: ServiceMember = record.decode()?;
             if member.generation != saved.generation
                 || !matches!(
                     member.phase,
@@ -441,13 +430,12 @@ impl AgentState {
             {
                 return Ok(false);
             }
-            let Some(binding_record) = self.store.get(&binding_key).await? else {
+            let Some((binding_record, binding)) = self.load::<AgentBinding>(&binding_key).await?
+            else {
                 return Ok(false);
             };
-            let binding: AgentBinding = binding_record.decode()?;
             if binding.phase != BindingPhase::Active
-                || binding.generation != member.generation
-                || binding.current.environment_id != member.environment_id
+                || !member.matches_binding(&binding)
                 || binding
                     .creation_attempts
                     .get(&member.environment_id)
@@ -485,22 +473,19 @@ impl AgentState {
         let pool_key = saved.pool_key()?;
         let version = saved.binding.template_ref.name();
         for _ in 0..limits::CAS_ATTEMPTS {
-            let Some(record) = self.store.get(&key).await? else {
+            let Some((record, mut member)) = self.load::<ServiceMember>(&key).await? else {
                 return Ok(None);
             };
-            let mut member: ServiceMember = record.decode()?;
             if member.generation != saved.generation
                 || member.phase == ServiceMemberPhase::Deleting
                 || (member.phase == ServiceMemberPhase::Draining) == drain
             {
                 return Ok(Some(member));
             }
-            let pool_record = self
-                .store
-                .get(&pool_key)
+            let (pool_record, mut pool) = self
+                .load::<PoolIntent>(&pool_key)
                 .await?
                 .ok_or_else(|| Error::Corrupt("service pool missing".into()))?;
-            let mut pool: PoolIntent = pool_record.decode()?;
             let target = pool.target_by_version.get(version).copied().unwrap_or(0);
             let allocated = pool.allocated_by_version.get(version).copied().unwrap_or(0);
             let count = pool.draining_by_version.entry(version.into()).or_default();
@@ -543,10 +528,9 @@ impl AgentState {
         let key = saved.key()?;
         let binding_key = binding_key(&saved.binding)?;
         for _ in 0..limits::CAS_ATTEMPTS {
-            let Some(record) = self.store.get(&key).await? else {
+            let Some((record, mut member)) = self.load::<ServiceMember>(&key).await? else {
                 return Ok(None);
             };
-            let mut member: ServiceMember = record.decode()?;
             if member.generation != saved.generation
                 || member.sessions != 0
                 || member.running_requests != 0
@@ -557,15 +541,11 @@ impl AgentState {
             {
                 return Ok(None);
             }
-            let binding_record = self
-                .store
-                .get(&binding_key)
+            let (binding_record, mut binding) = self
+                .load::<AgentBinding>(&binding_key)
                 .await?
                 .ok_or_else(|| Error::Corrupt("service member Binding missing".into()))?;
-            let mut binding: AgentBinding = binding_record.decode()?;
-            if member.generation != binding.generation
-                || member.environment_id != binding.current.environment_id
-            {
+            if !member.matches_binding(&binding) {
                 return Err(Error::Corrupt(
                     "service member Binding identity mismatch".into(),
                 ));
@@ -597,22 +577,19 @@ impl AgentState {
             environment_owner_key(&saved.binding.tenant, &saved.environment_id)?,
         ];
         for _ in 0..limits::CAS_ATTEMPTS {
-            let Some(record) = self.store.get(&key).await? else {
+            let Some((record, member)) = self.load::<ServiceMember>(&key).await? else {
                 return Ok(());
             };
-            let member: ServiceMember = record.decode()?;
             if member.generation != saved.generation || member.phase != ServiceMemberPhase::Deleting
             {
                 return Err(Error::Conflict(
                     "service member deletion identity changed".into(),
                 ));
             }
-            let pool_record = self
-                .store
-                .get(&pool_key)
+            let (pool_record, mut pool) = self
+                .load::<PoolIntent>(&pool_key)
                 .await?
                 .ok_or_else(|| Error::Corrupt("service pool missing".into()))?;
-            let mut pool: PoolIntent = pool_record.decode()?;
             let version = member.binding.template_ref.name();
             release_slot(&mut pool.allocated_by_version, version)?;
             release_slot(&mut pool.draining_by_version, version)?;
@@ -653,13 +630,11 @@ impl AgentState {
             .await?
             .filter(|template| template.shared_service)
             .ok_or_else(|| Error::Invalid("version cannot serve shared requests".into()))?;
-        let snapshot = self
-            .store
-            .get(&pool_key)
+        let (mut record, mut pool) = self
+            .load::<PoolIntent>(&pool_key)
             .await?
-            .ok_or_else(|| Error::Conflict("pool removed".into()))?
-            .decode::<crate::PoolIntent>()?;
-        let task = snapshot
+            .ok_or_else(|| Error::Conflict("pool removed".into()))?;
+        let task = pool
             .control
             .pending_creates
             .get(version)
@@ -716,12 +691,7 @@ impl AgentState {
             scope: scope.clone(),
             alias: alias.alias.clone(),
         };
-        let key = member_key(
-            &scope.tenant,
-            &scope.template,
-            &alias.alias,
-            &scope.binding_id,
-        )?;
+        let key = member.key()?;
         let records = [
             put(&key, &member)?,
             put(&binding_key(&scope)?, &binding)?,
@@ -732,28 +702,21 @@ impl AgentState {
             )?,
         ];
         for _ in 0..limits::CAS_ATTEMPTS {
-            let record = self
-                .store
-                .get(&pool_key)
-                .await?
-                .ok_or_else(|| Error::Conflict("service pool missing".into()))?;
-            let mut pool: PoolIntent = record.decode()?;
             if pool.alias_revision != expected_alias_revision {
                 return Err(Error::Conflict(
                     "service alias changed before reservation".into(),
                 ));
             }
-            let allocated = pool.allocated_by_version.get(version).copied().unwrap_or(0);
             let mut checks = vec![check(&pool_key, &record)];
-            let next = pool
-                .control
-                .pending_creates
-                .get(version)
-                .and_then(|ids| ids.last());
-            if next != task.as_ref() {
+            let pending = &mut pool.control.pending_creates;
+            let next = pending.get_mut(version).and_then(Vec::pop);
+            if next != task {
                 return Ok(None);
             }
-            if task.is_some() {
+            if next.is_some() {
+                if pending.get(version).is_some_and(Vec::is_empty) {
+                    pending.remove(version);
+                }
                 let (settings, _) = self.settings_snapshot().await?;
                 if settings.expected.as_ref().map(|v| v.as_str())
                     != pool.control.settings_revision.as_deref()
@@ -777,12 +740,6 @@ impl AgentState {
                     return Ok(None);
                 }
                 checks.push(qcheck);
-                if let Some(ids) = pool.control.pending_creates.get_mut(version) {
-                    ids.pop();
-                    if ids.is_empty() {
-                        pool.control.pending_creates.remove(version);
-                    }
-                }
             }
             if pool.physical_members() >= u64::from(pool.policy.max_replicas)
                 || pool.active_members(version)
@@ -790,8 +747,7 @@ impl AgentState {
             {
                 return Ok(None);
             }
-            pool.allocated_by_version
-                .insert(version.into(), allocated + 1);
+            *pool.allocated_by_version.entry(version.into()).or_default() += 1;
             checks.extend(records.iter().map(|put| Check {
                 key: put.key.clone(),
                 expected: None,
@@ -800,7 +756,12 @@ impl AgentState {
             writes.extend(records.iter().cloned());
             match self.store.commit(&Transaction::new(checks, writes)?).await {
                 Ok(true) => return Ok(Some(member)),
-                Ok(false) => {}
+                Ok(false) => {
+                    (record, pool) = self
+                        .load::<PoolIntent>(&pool_key)
+                        .await?
+                        .ok_or_else(|| Error::Conflict("service pool missing".into()))?;
+                }
                 Err(error @ Error::OutcomeUnknown(_)) => {
                     return match self.store.get(&key).await {
                         Ok(Some(saved)) => saved.decode().map(Some),

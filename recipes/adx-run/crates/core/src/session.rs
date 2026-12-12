@@ -15,6 +15,14 @@ pub struct SessionScope {
 }
 
 impl SessionScope {
+    pub fn pool_key(&self) -> [String; 3] {
+        [
+            self.tenant.clone(),
+            self.template.clone(),
+            self.alias.clone(),
+        ]
+    }
+
     pub fn validate(&self) -> ValidationResult {
         crate::identifier(&self.tenant, "tenant")?;
         crate::identifier(&self.template, "template")?;

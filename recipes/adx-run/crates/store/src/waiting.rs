@@ -34,8 +34,11 @@ impl Waiter {
     fn key(&self) -> RequestKey {
         [self.session.clone(), self.id.clone(), self.owner.clone()]
     }
+    fn needs_renewal(&self, now: u64) -> bool {
+        self.live_until <= now.saturating_add(300)
+    }
     fn renew(&mut self, now: u64) -> bool {
-        if self.live_until > now.saturating_add(300) {
+        if !self.needs_renewal(now) {
             return false;
         }
         self.live_until = now.saturating_add(500);
@@ -83,19 +86,15 @@ impl Queue {
             self.sequence = self.sequence.saturating_add(1);
         }
         self.items.retain(|w| !w.matches(r));
-        if !self.items.iter().any(|w| w.session == r.scope.session) {
-            return;
-        }
-        // Rotate the just-served group behind other sessions.
-        let (mut same, mut rest): (Vec<_>, Vec<_>) = self
+        // Move the just-served session behind the others, preserving FIFO order.
+        let mut same: Vec<_> = self
             .items
-            .drain(..)
-            .partition(|w| w.session == r.scope.session);
+            .extract_if(.., |w| w.session == r.scope.session)
+            .collect();
         for w in &mut same {
             w.pinned = Some(id.to_owned());
         }
-        rest.extend(same);
-        self.items = rest;
+        self.items.extend(same);
     }
 }
 impl AgentState {
@@ -106,19 +105,7 @@ impl AgentState {
         alias: &str,
     ) -> Result<(Check, Queue)> {
         let key = Key::new("service-waiters", &[tenant, template, alias])?;
-        let row = self.store.get(&key).await?;
-        let queue = row
-            .as_ref()
-            .map(|r| r.decode())
-            .transpose()?
-            .unwrap_or_default();
-        Ok((
-            Check {
-                key,
-                expected: row.map(|r| r.revision),
-            },
-            queue,
-        ))
+        self.snapshot(key).await
     }
     pub async fn waiting_counts(&self, pool: &PoolIntent) -> Result<(usize, usize)> {
         let (_, mut q) = self
@@ -139,15 +126,11 @@ impl AgentState {
         Ok((new.len(), pinned))
     }
     pub async fn cancel_wait(&self, r: &AdmissionRequest) -> Result<bool> {
-        let key = Key::new(
-            "service-waiters",
-            &[&r.scope.tenant, &r.scope.template, &r.scope.alias],
-        )?;
+        let s = &r.scope;
         for _ in 0..adx_agent_core::limits::CAS_ATTEMPTS {
-            let Some(row) = self.store.get(&key).await? else {
-                return Ok(false);
-            };
-            let mut q: Queue = row.decode()?;
+            let (check, mut q) = self
+                .queue_snapshot(&s.tenant, &s.template, &s.alias)
+                .await?;
             let Some(pos) = q
                 .items
                 .iter()
@@ -161,16 +144,13 @@ impl AgentState {
             if removed.pinned.is_none() && !q.items.iter().any(|w| w.session == removed.session) {
                 q.changed(now);
             }
+            let write = put(&check.key, &q)?;
             if self
                 .store
-                .commit(&Transaction::new(
-                    vec![crate::state::check(&key, &row)],
-                    vec![put(&key, &q)?],
-                )?)
+                .commit(&Transaction::new(vec![check], vec![write])?)
                 .await?
             {
-                self.notify_pool(&r.scope.tenant, &r.scope.template, &r.scope.alias)
-                    .await;
+                self.notify_pool(&s.tenant, &s.template, &s.alias).await;
                 return Ok(true);
             }
         }
@@ -193,7 +173,7 @@ impl AgentState {
     // One reader per active pool and replica. A dropped HTTP future stops renewing its lease.
     pub async fn wait_for_slot(&self, r: &AdmissionRequest) {
         let s = &r.scope;
-        let key = [s.tenant.clone(), s.template.clone(), s.alias.clone()];
+        let key = s.pool_key();
         let next = Arc::new(Notify::new());
         {
             let mut pools = self.waiters.lock().await;
@@ -225,23 +205,12 @@ impl AgentState {
         q: &mut Queue,
         now: u64,
     ) {
-        if !q
-            .items
-            .iter()
-            .any(|w| w.live_until <= now.saturating_add(300))
-        {
-            return;
-        }
         let pools = self.waiters.lock().await;
-        let Some(local) = pools.get(&[
-            scope.tenant.clone(),
-            scope.template.clone(),
-            scope.alias.clone(),
-        ]) else {
+        let Some(local) = pools.get(&scope.pool_key()) else {
             return;
         };
         for w in &mut q.items {
-            if w.live_until <= now.saturating_add(300)
+            if w.needs_renewal(now)
                 && local
                     .pending
                     .get(&w.key())

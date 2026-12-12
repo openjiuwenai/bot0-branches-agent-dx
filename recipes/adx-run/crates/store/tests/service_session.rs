@@ -6,7 +6,7 @@ use adx_agent_core::{
 };
 use adx_agent_store::{
     AgentState, MemoryRepository, PoolIntent, RedisRepository, Repository, RuntimeFailureEvidence,
-    ServiceMemberPhase,
+    ServiceMember, ServiceMemberPhase,
 };
 use serde_json::json;
 use std::sync::{
@@ -14,6 +14,40 @@ use std::sync::{
     Arc,
 };
 use std::time::Duration;
+
+async fn allocate(
+    state: &AgentState,
+    alias: &adx_agent_core::activator::AliasSnapshot,
+    version: &str,
+) -> ServiceMember {
+    state
+        .reserve_service_member(&alias.config, &alias.revision, version, None)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn saved_session(
+    state: &AgentState,
+    request: &AdmissionRequest,
+) -> adx_agent_core::session::Session {
+    state.session(&request.scope).await.unwrap().unwrap()
+}
+
+async fn member_for(state: &AgentState, receipt: &Receipt) -> ServiceMember {
+    state
+        .service_member_by_environment("tenant", &receipt.mapping.environment_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn complete(state: &AgentState, request: &AdmissionRequest, receipt: &Receipt) {
+    state
+        .complete_service_request(request, &receipt.admission_id)
+        .await
+        .unwrap();
+}
 
 async fn read_pool(state: &AgentState, alias: &str) -> PoolIntent {
     state
@@ -62,11 +96,7 @@ async fn ready_pool(state: &AgentState, tenant: &str, alias: &str) {
     }))
     .unwrap();
     let alias = state.update_alias(&update).await.unwrap();
-    let member = state
-        .reserve_service_member(&alias.config, &alias.revision, "1", None)
-        .await
-        .unwrap()
-        .unwrap();
+    let member = allocate(state, &alias, "1").await;
     state
         .observe_service_member(&member, ServiceMemberPhase::Ready, Some("runtime"))
         .await
@@ -129,7 +159,7 @@ async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
     };
     assert_eq!(first.mapping, second.mapping);
     assert_ne!(first.admission_id, second.admission_id);
-    let saved = a.session(&one.scope).await.unwrap().unwrap();
+    let saved = saved_session(&a, &one).await;
     assert_eq!(saved.in_flight, 2);
     assert!(matches!(
         b.try_admit_service(&one, deadline).await.unwrap(),
@@ -141,13 +171,9 @@ async fn test_concurrency(a: Arc<dyn Repository>, b: Arc<dyn Repository>) {
         let receipt = reserve(&b, &isolated, deadline).await;
         assert_ne!(receipt.mapping.environment_id, first.mapping.environment_id);
     }
-    a.complete_service_request(&one, &first.admission_id)
-        .await
-        .unwrap();
-    b.complete_service_request(&one, &first.admission_id)
-        .await
-        .unwrap();
-    assert_eq!(a.session(&one.scope).await.unwrap().unwrap().in_flight, 1);
+    complete(&a, &one, &first).await;
+    complete(&b, &one, &first).await;
+    assert_eq!(saved_session(&a, &one).await.in_flight, 1);
 }
 
 #[tokio::test]
@@ -185,58 +211,26 @@ async fn ttl_uses_latest_admission_and_store_time() {
     let first = reserve(&a, &one, deadline).await;
     let second = reserve(&a, &two, deadline).await;
     time.store(2000, Ordering::SeqCst);
-    a.complete_service_request(&two, &second.admission_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        a.session(&one.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .idle_deadline_unix_ms,
-        None
-    );
+    complete(&a, &two, &second).await;
+    assert_eq!(saved_session(&a, &one).await.idle_deadline_unix_ms, None);
     time.store(3000, Ordering::SeqCst);
-    a.complete_service_request(&one, &first.admission_id)
-        .await
-        .unwrap();
+    complete(&a, &one, &first).await;
     assert_eq!(
-        a.session(&one.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .idle_deadline_unix_ms,
+        saved_session(&a, &one).await.idle_deadline_unix_ms,
         Some(33_000)
     );
     let three = request("tenant", "prod", "S1", "three", None);
     time.store(32_000, Ordering::SeqCst);
     let third = reserve(&a, &three, deadline).await;
-    assert_eq!(
-        a.session(&one.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .effective_ttl_seconds,
-        30
-    );
+    assert_eq!(saved_session(&a, &one).await.effective_ttl_seconds, 30);
     let four = request("tenant", "prod", "S1", "four", Some(0));
     let fourth = reserve(&a, &four, deadline).await;
     let five = request("tenant", "prod", "S1", "five", Some(120));
     assert!(a.try_admit_service(&five, deadline).await.is_err());
-    a.complete_service_request(&four, &fourth.admission_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        a.session(&one.scope).await.unwrap().unwrap().phase,
-        SessionPhase::Closing
-    );
-    a.complete_service_request(&three, &third.admission_id)
-        .await
-        .unwrap();
-    assert_eq!(
-        a.session(&one.scope).await.unwrap().unwrap().phase,
-        SessionPhase::Closed
-    );
+    complete(&a, &four, &fourth).await;
+    assert_eq!(saved_session(&a, &one).await.phase, SessionPhase::Closing);
+    complete(&a, &three, &third).await;
+    assert_eq!(saved_session(&a, &one).await.phase, SessionPhase::Closed);
 }
 
 #[tokio::test]
@@ -247,10 +241,7 @@ async fn idle_expiry_reopens_the_same_session_id_with_one_new_mapping() {
     let original = request("tenant", "prod", "S1", "first", Some(1));
     let deadline = 10_000;
     let first = reserve(&state, &original, deadline).await;
-    state
-        .complete_service_request(&original, &first.admission_id)
-        .await
-        .unwrap();
+    complete(&state, &original, &first).await;
 
     time.store(2000, Ordering::SeqCst);
     let one = request("tenant", "prod", "S1", "second", Some(1));
@@ -272,18 +263,11 @@ async fn idle_expiry_reopens_the_same_session_id_with_one_new_mapping() {
         state.try_admit_service(&original, deadline).await.unwrap(),
         Admission::Duplicate(receipt) if receipt.admission_id == first.admission_id
     ));
-    state
-        .complete_service_request(&original, &first.admission_id)
-        .await
-        .unwrap();
-    let session = state.session(&original.scope).await.unwrap().unwrap();
+    complete(&state, &original, &first).await;
+    let session = saved_session(&state, &original).await;
     assert_eq!(session.mapping, one.mapping);
     assert_eq!(session.in_flight, 2);
-    let member = state
-        .service_member_by_environment("tenant", &one.mapping.environment_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let member = member_for(&state, &one).await;
     assert_eq!(member.sessions, 1);
     assert_eq!(member.running_requests, 2);
 }
@@ -336,26 +320,11 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
     let deadline = 10_000;
     let receipt = reserve(&state, &original, deadline).await;
     time.store(3000, Ordering::SeqCst);
-    let member = state
-        .service_member_by_environment("tenant", &receipt.mapping.environment_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let member = member_for(&state, &receipt).await;
     state.sweep_service_activity(&member).await.unwrap();
-    assert_eq!(
-        state
-            .session(&original.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .in_flight,
-        1
-    );
+    assert_eq!(saved_session(&state, &original).await.in_flight, 1);
 
-    state
-        .complete_service_request(&original, &receipt.admission_id)
-        .await
-        .unwrap();
+    complete(&state, &original, &receipt).await;
     time.store(3999, Ordering::SeqCst);
     state.sweep_service_activity(&member).await.unwrap();
     assert!(state.session(&original.scope).await.unwrap().is_some());
@@ -375,11 +344,7 @@ async fn idle_sweep_deletes_the_mapping_while_admission_rechecks_it() {
         state.sweep_service_activity(&member).await.unwrap();
         state.sweep_service_activity(&member).await.unwrap();
         assert!(state.session(&original.scope).await.unwrap().is_none());
-        let member = state
-            .service_member_by_environment("tenant", &receipt.mapping.environment_id)
-            .await
-            .unwrap()
-            .unwrap();
+        let member = member_for(&state, &receipt).await;
         assert_eq!(member.sessions, 0);
         assert_eq!(member.running_requests, 0);
         paused.resume.notify_one();
@@ -421,20 +386,9 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
         Admission::Full { until: 12000 }
     ));
     assert!(a.session(&other.scope).await.unwrap().is_none());
-    assert_eq!(
-        a.session(&ninth.scope)
-            .await
-            .unwrap()
-            .unwrap()
-            .effective_ttl_seconds,
-        120
-    );
+    assert_eq!(saved_session(&a, &ninth).await.effective_ttl_seconds, 120);
     let (one, receipt) = &receipts[0];
-    let member = a
-        .service_member_by_environment("tenant", &receipt.mapping.environment_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let member = member_for(&a, receipt).await;
     a.observe_service_member(&member, ServiceMemberPhase::Draining, Some("runtime"))
         .await
         .unwrap();
@@ -442,9 +396,7 @@ async fn saturated_member_cannot_take_a_ninth_request_or_move_a_session() {
         a.try_admit_service(&other, 100_000).await.unwrap(),
         Admission::Full { .. }
     ));
-    a.complete_service_request(one, &receipt.admission_id)
-        .await
-        .unwrap();
+    complete(&a, one, receipt).await;
     assert!(matches!(
         a.try_admit_service(&ninth, 100_000).await.unwrap(),
         Admission::Reserved(_)
@@ -467,18 +419,11 @@ async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
         kind: ReceiptUpdateKind::Forwarding,
     };
     a.transition_receipt(&update, 200_000).await.unwrap();
-    let member = a
-        .service_member_by_environment("tenant", &second.mapping.environment_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let member = member_for(&a, &second).await;
     time.store(20_000, Ordering::SeqCst);
     a.sweep_service_activity(&member).await.unwrap();
-    assert_eq!(
-        a.session(&one.scope).await.unwrap().unwrap().phase,
-        SessionPhase::Closed
-    );
-    assert_eq!(a.session(&two.scope).await.unwrap().unwrap().in_flight, 1);
+    assert_eq!(saved_session(&a, &one).await.phase, SessionPhase::Closed);
+    assert_eq!(saved_session(&a, &two).await.in_flight, 1);
     assert!(a
         .transition_receipt(
             &ReceiptUpdate {
@@ -491,14 +436,7 @@ async fn abandoned_reservation_releases_capacity_but_forwarding_retains_it() {
         .await
         .is_err());
     assert!(a.transition_receipt(&update, 200_000).await.is_err());
-    assert_eq!(
-        a.service_member_by_environment("tenant", &second.mapping.environment_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .running_requests,
-        1
-    );
+    assert_eq!(member_for(&a, &second).await.running_requests, 1);
 }
 
 #[tokio::test]
@@ -541,17 +479,9 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
             .unwrap();
     update.service_pool.as_mut().unwrap().max_replicas = 2;
     let alias = state.update_alias(&update).await.unwrap();
-    let old = state
-        .service_member_by_environment("tenant", &previous.mapping.environment_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let old = member_for(&state, &previous).await;
     state.set_service_member_draining(&old, true).await.unwrap();
-    let replacement = state
-        .reserve_service_member(&alias.config, &alias.revision, "2", None)
-        .await
-        .unwrap()
-        .unwrap();
+    let replacement = allocate(&state, &alias, "2").await;
     state
         .observe_service_member(&replacement, ServiceMemberPhase::Ready, Some("runtime2"))
         .await
@@ -570,12 +500,7 @@ async fn a_cutover_uses_the_actual_pinned_versions_admission_budgets() {
         };
         assert_eq!(until, 10000 + expected);
         assert_eq!(
-            state
-                .session(&later.scope)
-                .await
-                .unwrap()
-                .unwrap()
-                .effective_ttl_seconds,
+            saved_session(&state, &later).await.effective_ttl_seconds,
             30
         );
     }
@@ -637,14 +562,12 @@ async fn unknown_admission_uses_exact_receipt_and_does_not_reapply_a_retry() {
     let mut changed = request.clone();
     changed.request_id = "new-request".into();
     assert!(b.try_admit_service(&changed, deadline).await.is_err());
-    let saved = b.session(&request.scope).await.unwrap().unwrap();
+    let saved = saved_session(&b, &request).await;
     assert_eq!(saved.in_flight, 1);
     assert_eq!(saved.phase, SessionPhase::Closing);
-    b.complete_service_request(&request, &original.admission_id)
-        .await
-        .unwrap();
+    complete(&b, &request, &original).await;
     assert_eq!(
-        a.session(&request.scope).await.unwrap().unwrap().phase,
+        saved_session(&a, &request).await.phase,
         SessionPhase::Closed
     );
 }
@@ -681,24 +604,16 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
     let one = request("tenant", "prod", "pinned", "one", Some(120));
     let deadline = adx_agent_core::unix_time_millis() + 30_000;
     let first = reserve(&a, &one, deadline).await;
-    a.complete_service_request(&one, &first.admission_id)
-        .await
-        .unwrap();
+    complete(&a, &one, &first).await;
     let automatic = request("tenant", "prod", "auto-pinned", "one", Some(120));
     let automatic_first = reserve(&a, &automatic, deadline).await;
-    a.complete_service_request(&automatic, &automatic_first.admission_id)
-        .await
-        .unwrap();
-    let old = a
-        .service_member_by_environment("tenant", &first.mapping.environment_id)
-        .await
-        .unwrap()
-        .unwrap();
+    complete(&a, &automatic, &automatic_first).await;
+    let old = member_for(&a, &first).await;
     a.mark_service_runtime_failed(&old, RuntimeFailureEvidence::Unconfirmed)
         .await
         .unwrap();
     assert_eq!(
-        a.session(&one.scope).await.unwrap().unwrap().phase,
+        saved_session(&a, &one).await.phase,
         SessionPhase::RecoveryRequired
     );
     let scope = AliasRequest {
@@ -715,30 +630,16 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
         },
     };
     assert!(a.command_service_pool(&recover).await.is_err());
-    let unknown = a
-        .service_member_by_environment("tenant", &first.mapping.environment_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let unknown = member_for(&a, &first).await;
     a.observe_service_member(&unknown, ServiceMemberPhase::Ready, Some("runtime"))
         .await
         .unwrap();
     a.command_service_pool(&recover).await.unwrap();
-    assert_eq!(
-        a.session(&one.scope).await.unwrap().unwrap().mapping,
-        first.mapping
-    );
+    assert_eq!(saved_session(&a, &one).await.mapping, first.mapping);
 
-    let pool = read_pool(&a, "prod").await;
-    let mut policy = pool.policy;
-    policy.max_replicas = 2;
-    let update = AliasUpdate {
-        config: pool.config,
-        expected_revision: Some(pool.alias_revision),
-        service_pool: Some(policy),
-        operation_id: Some("allow-second".into()),
-    };
-    let alias = a.update_alias(&update).await.unwrap();
+    let mut pool = read_pool(&a, "prod").await;
+    pool.policy.max_replicas = 2;
+    let alias = apply_pool(&a, pool, "allow-second").await;
     let pool = read_pool(&a, "prod").await;
     a.command_service_pool(&PoolCommand {
         scope: scope.clone(),
@@ -748,11 +649,7 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
     })
     .await
     .unwrap();
-    let replacement = a
-        .reserve_service_member(&alias.config, &alias.revision, "1", None)
-        .await
-        .unwrap()
-        .unwrap();
+    let replacement = allocate(&a, &alias, "1").await;
     a.observe_service_member(&replacement, ServiceMemberPhase::Ready, Some("runtime2"))
         .await
         .unwrap();
@@ -767,10 +664,8 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
         a.try_admit_service(&automatic, deadline).await.unwrap(),
         Admission::Duplicate(receipt) if receipt.mapping == automatic_first.mapping
     ));
-    a.complete_service_request(&next, &rebound.admission_id)
-        .await
-        .unwrap();
-    let saved = a.session(&automatic.scope).await.unwrap().unwrap();
+    complete(&a, &next, &rebound).await;
+    let saved = saved_session(&a, &automatic).await;
     assert_eq!(saved.phase, SessionPhase::Active);
     assert_eq!(saved.mapping, rebound.mapping);
     assert_eq!(saved.in_flight, 0);
@@ -789,10 +684,8 @@ async fn authorized_recovery_checks_original_execution_before_rebuilding_affinit
         a.command_service_pool(&rebuild).await.unwrap().revision,
         updated.revision
     );
-    a.complete_service_request(&one, &first.admission_id)
-        .await
-        .unwrap();
-    let saved = a.session(&one.scope).await.unwrap().unwrap();
+    complete(&a, &one, &first).await;
+    let saved = saved_session(&a, &one).await;
     assert_eq!(saved.mapping.runtime_id, "runtime2");
     assert_eq!(saved.in_flight, 0);
     let receipt = a
@@ -850,11 +743,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
     assert_ne!(one.unwrap(), two.unwrap());
     assert_eq!(get().await.target_by_version["1"], 3);
     for i in 0..3 {
-        let m = a
-            .reserve_service_member(&alias.config, &alias.revision, "1", None)
-            .await
-            .unwrap()
-            .unwrap();
+        let m = allocate(&a, &alias, "1").await;
         a.observe_service_member(&m, ServiceMemberPhase::Ready, Some(&format!("runtime{i}")))
             .await
             .unwrap();
@@ -866,9 +755,7 @@ async fn scale_from_zero_reserve_once_and_reclaim_only_after_two_idle_windows() 
         .is_none());
     let r = request("tenant", "cold", "0", "r", None);
     let receipt = reserve(&a, &r, 100_000).await;
-    a.complete_service_request(&r, &receipt.admission_id)
-        .await
-        .unwrap();
+    complete(&a, &r, &receipt).await;
     clock.store(40_100, Ordering::SeqCst);
     for (_, m) in a.service_members(&alias.config, None, 10).await.unwrap() {
         a.sweep_service_activity(&m).await.unwrap();
@@ -892,11 +779,7 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
     let mut r = request("tenant", "prod", "retry", "operation", None);
     let deadline = adx_agent_core::unix_time_millis() + 120000;
     let first = reserve(&a, &r, deadline).await;
-    let m = a
-        .service_member_by_environment("tenant", &first.mapping.environment_id)
-        .await
-        .unwrap()
-        .unwrap();
+    let m = member_for(&a, &first).await;
     r.retry_of = Some(first.admission_id.clone());
     assert!(matches!(
         a.try_admit_service(&r, deadline).await.unwrap(),
@@ -924,20 +807,8 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
     let mut config = read_pool(&a, "prod").await;
     config.policy.max_replicas = 2;
     config.policy.reserved_replicas = 2;
-    let alias = a
-        .update_alias(&AliasUpdate {
-            config: config.config.clone(),
-            service_pool: Some(config.policy),
-            expected_revision: Some(config.alias_revision),
-            operation_id: Some("replace".into()),
-        })
-        .await
-        .unwrap();
-    let next = a
-        .reserve_service_member(&alias.config, &alias.revision, "1", None)
-        .await
-        .unwrap()
-        .unwrap();
+    let alias = apply_pool(&a, config, "replace").await;
+    let next = allocate(&a, &alias, "1").await;
     a.observe_service_member(&next, ServiceMemberPhase::Ready, Some("new-runtime"))
         .await
         .unwrap();
@@ -948,7 +819,7 @@ async fn only_unsent_reservations_can_retry_the_same_request_after_confirmed_sto
         .complete_service_request(&external, &first.admission_id)
         .await
         .is_err());
-    assert_eq!(a.session(&r.scope).await.unwrap().unwrap().in_flight, 1);
+    assert_eq!(saved_session(&a, &r).await.in_flight, 1);
 }
 
 #[tokio::test]
@@ -1010,11 +881,7 @@ async fn capacity_snapshot_checks_every_member_even_above_one_transaction_page()
     pool.policy.max_replicas = 131;
     let alias = apply_pool(&state, pool, "large").await;
     for _ in 1..130 {
-        state
-            .reserve_service_member(&alias.config, &alias.revision, "1", None)
-            .await
-            .unwrap()
-            .unwrap();
+        allocate(&state, &alias, "1").await;
     }
     state.plan_service_capacity(&get().await).await.unwrap();
     let p = get().await;
@@ -1034,11 +901,7 @@ async fn short_waiters_can_use_existing_slots_but_do_not_launch_slow_cold_starts
     pool.policy.target_concurrency = 1;
     let alias = apply_pool(&state, pool, "slow").await;
     for i in 1..5 {
-        let m = state
-            .reserve_service_member(&alias.config, &alias.revision, "1", None)
-            .await
-            .unwrap()
-            .unwrap();
+        let m = allocate(&state, &alias, "1").await;
         clock.fetch_add(3000, Ordering::SeqCst);
         state
             .observe_service_member(&m, ServiceMemberPhase::Ready, Some(&format!("runtime{i}")))
@@ -1117,11 +980,7 @@ async fn zero_targets_complete_and_pinned_waiters_do_not_hide_other_members() {
             assert_eq!(op["operation"]["status"], "complete");
         }
     }
-    let m = state
-        .reserve_service_member(&alias.config, &alias.revision, "1", None)
-        .await
-        .unwrap()
-        .unwrap();
+    let m = allocate(&state, &alias, "1").await;
     state
         .observe_service_member(&m, ServiceMemberPhase::Ready, Some("second"))
         .await
@@ -1144,10 +1003,7 @@ async fn zero_targets_complete_and_pinned_waiters_do_not_hide_other_members() {
         state.try_admit_service(&next, 30000).await.unwrap(),
         Admission::Full { .. }
     ));
-    state
-        .complete_service_request(&pinned, &r.admission_id)
-        .await
-        .unwrap();
+    complete(&state, &pinned, &r).await;
     let sid = (0..50)
         .map(|i| format!("new-{i}"))
         .find(|s| alias.config.select(s).unwrap() == "1")
@@ -1184,10 +1040,7 @@ async fn waiting_is_scoped_and_only_the_next_request_retries() {
     tokio::pin!(a, b);
     tokio::select! {_=&mut a=>panic!(),_=&mut b=>panic!(),_=tokio::task::yield_now()=>{}}
     let r = &holders[0];
-    state
-        .complete_service_request(&r.request, &r.admission_id)
-        .await
-        .unwrap();
+    complete(&state, &r.request, r).await;
     tokio::time::timeout(Duration::from_millis(500), a)
         .await
         .unwrap();

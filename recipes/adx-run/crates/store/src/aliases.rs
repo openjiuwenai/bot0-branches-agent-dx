@@ -93,16 +93,7 @@ fn alias_key(tenant: &str, template: &str, alias: &str) -> Result<Key> {
     Key::new("alias", &[tenant, template, alias])
 }
 pub(crate) fn rollout_key(scope: &Scope) -> Result<Key> {
-    Key::new(
-        "binding-rollout",
-        &[
-            &scope.tenant,
-            &scope.template,
-            scope.template_ref.kind(),
-            scope.template_ref.name(),
-            &scope.binding_id,
-        ],
-    )
+    crate::state::binding_record_key("binding-rollout", scope)
 }
 
 /// Persisted retry metadata for one Binding generation and version change.
@@ -301,16 +292,11 @@ impl AgentState {
                 return Err(Error::Invalid("alias seed is immutable".into()));
             }
         }
-        let previous_pool = self.store.get(&pool_key).await?;
-        let saved_pool = previous_pool
-            .as_ref()
-            .map(Record::decode::<PoolIntent>)
-            .transpose()?;
-        let effective = match (&request.service_pool, &saved_pool) {
-            (Some(policy), _) => Some(policy.clone()),
-            (None, Some(saved)) => Some(saved.policy.clone()),
-            (None, None) => None,
-        };
+        let (previous_revision, saved_pool) = self.load::<PoolIntent>(&pool_key).await?.unzip();
+        let effective = request
+            .service_pool
+            .clone()
+            .or_else(|| saved_pool.as_ref().map(|p| p.policy.clone()));
         if let Some(policy) = &effective {
             policy.validate(&config.versions).map_err(Error::Invalid)?;
             if saved_pool
@@ -349,9 +335,8 @@ impl AgentState {
         let mut checks = vec![Check { key, expected }];
         let mut writes = vec![value];
         if let Some(policy) = effective {
-            let mut control = saved_pool
-                .as_ref()
-                .map(|p| p.control.clone())
+            let (mut control, draining_by_version, allocated_by_version) = saved_pool
+                .map(|p| (p.control, p.draining_by_version, p.allocated_by_version))
                 .unwrap_or_default();
             control
                 .startup_ms
@@ -361,13 +346,8 @@ impl AgentState {
                 target_by_version: Default::default(),
                 control,
                 config: config.clone(),
-                draining_by_version: saved_pool
-                    .as_ref()
-                    .map(|pool| pool.draining_by_version.clone())
-                    .unwrap_or_default(),
-                allocated_by_version: saved_pool
-                    .map(|pool| pool.allocated_by_version)
-                    .unwrap_or_default(),
+                draining_by_version,
+                allocated_by_version,
                 alias_revision: snapshot.revision.clone(),
 
                 policy,
@@ -376,7 +356,7 @@ impl AgentState {
             writes.push(put(&pool_key, &intent)?);
             checks.push(Check {
                 key: pool_key,
-                expected: previous_pool.map(|record| record.revision),
+                expected: previous_revision.map(|record| record.revision),
             });
         }
         if let Some(op) = operation_key.as_ref() {

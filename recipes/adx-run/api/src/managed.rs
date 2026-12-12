@@ -1,6 +1,6 @@
 //! Gateway product facade. Product state and Environment lifecycle stay behind the Activator.
 use crate::request::RequestContext;
-use crate::{activator::Control, Error, Result};
+use crate::{activator::ActivatorClient, Error, Result};
 use adx_agent_core::cache::BoundedCache;
 use adx_agent_core::{activator::Target, target::Target as AccessTarget, *};
 use std::sync::Arc;
@@ -16,11 +16,11 @@ struct ActivationInput<'a> {
 }
 
 pub struct ManagedService {
-    control: Arc<dyn Control>,
+    control: Arc<ActivatorClient>,
     templates: Mutex<BoundedCache<TemplateKey, Arc<OnceCell<TemplateVersion>>>>,
 }
 impl ManagedService {
-    pub fn new(control: Arc<dyn Control>) -> Self {
+    pub fn new(control: Arc<ActivatorClient>) -> Self {
         Self {
             control,
             templates: Mutex::new(BoundedCache::new(1024)),
@@ -31,14 +31,24 @@ impl ManagedService {
         ctx: &RequestContext,
         request: &service_pool::SettingsRequest,
     ) -> Result<serde_json::Value> {
-        self.control.pool_settings(ctx, request).await
+        self.control
+            .request(
+                ctx,
+                "pools/settings",
+                request,
+                request.patch.is_some(),
+                None,
+            )
+            .await
     }
     pub async fn query_service_pool(
         &self,
         ctx: &RequestContext,
         request: &service_pool::PoolQuery,
     ) -> Result<serde_json::Value> {
-        self.control.query_service_pool(ctx, request).await
+        self.control
+            .request(ctx, "pools/query", request, false, None)
+            .await
     }
 
     pub async fn command_service_pool(
@@ -46,7 +56,9 @@ impl ManagedService {
         ctx: &RequestContext,
         request: &service_pool::PoolCommand,
     ) -> Result<service_pool::PoolOperation> {
-        self.control.command_service_pool(ctx, request).await
+        self.control
+            .request(ctx, "pools/command", request, true, None)
+            .await
     }
 
     pub async fn admit_service(
@@ -55,7 +67,9 @@ impl ManagedService {
         request: &session::AdmissionRequest,
     ) -> Result<session::Receipt> {
         request.validate().map_err(Error::Invalid)?;
-        self.control.admit_service(ctx, request).await
+        self.control
+            .request(ctx, "sessions/admit", request, true, None)
+            .await
     }
 
     pub async fn update_receipt(
@@ -63,7 +77,9 @@ impl ManagedService {
         ctx: &RequestContext,
         update: &session::ReceiptUpdate,
     ) -> Result<()> {
-        self.control.update_receipt(ctx, update).await
+        self.control
+            .request(ctx, "sessions/receipt", update, true, None)
+            .await
     }
 
     pub async fn is_service_environment(
@@ -73,12 +89,15 @@ impl ManagedService {
         environment: &str,
     ) -> Result<bool> {
         self.control
-            .is_service_environment(
+            .request(
                 ctx,
+                "sessions/member",
                 &session::MemberLookup {
                     tenant: tenant.into(),
                     environment: environment.into(),
                 },
+                false,
+                None,
             )
             .await
     }
@@ -92,7 +111,7 @@ impl ManagedService {
     }
 
     /// Initialization readiness of the underlying control plane (see
-    /// [`Control::ready`]). Startup latch only; never flips back on
+    /// [`ActivatorClient::ready`]). Startup latch only; never flips back on
     /// runtime failures.
     pub fn ready(&self) -> bool {
         self.control.ready()

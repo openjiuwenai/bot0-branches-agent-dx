@@ -4,20 +4,8 @@ use serde_json::{json, Value};
 
 impl AgentState {
     pub(crate) async fn settings_snapshot(&self) -> Result<(Check, PoolSettings)> {
-        let key = Key::new("pool-settings", &["platform"])?;
-        let record = self.store.get(&key).await?;
-        let effective = record
-            .as_ref()
-            .map(|r| r.decode())
-            .transpose()?
-            .unwrap_or_default();
-        Ok((
-            Check {
-                key,
-                expected: record.map(|r| r.revision),
-            },
-            effective,
-        ))
+        self.snapshot(Key::new("pool-settings", &["platform"])?)
+            .await
     }
     pub async fn pool_settings(&self, request: &SettingsRequest) -> Result<Value> {
         adx_agent_core::identifier(&request.actor, "authenticated tenant")

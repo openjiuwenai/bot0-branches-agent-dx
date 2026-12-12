@@ -13,7 +13,6 @@ use adx_agent_core::{
     },
 };
 
-const PAGE: usize = 32;
 const LEASE_MS: u64 = 15_000;
 pub(crate) const HISTORY_RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -24,8 +23,7 @@ pub(crate) fn session_key(scope: &SessionScope) -> Result<Key> {
     )
 }
 
-fn receipt_key(request: &AdmissionRequest) -> Result<Key> {
-    let scope = &request.scope;
+pub(crate) fn receipt_key(scope: &SessionScope, request_id: &str) -> Result<Key> {
     Key::new(
         "service-receipt",
         &[
@@ -33,7 +31,7 @@ fn receipt_key(request: &AdmissionRequest) -> Result<Key> {
             &scope.template,
             &scope.alias,
             &scope.session,
-            &request.request_id,
+            request_id,
         ],
     )
 }
@@ -128,7 +126,7 @@ impl AgentState {
             &[&scope.tenant, &scope.template, &scope.alias],
         )?;
         let session_key = session_key(scope)?;
-        let receipt_key = receipt_key(request)?;
+        let receipt_key = receipt_key(&request.scope, &request.request_id)?;
         let mut wait_cutoff = None;
         for retry in 0..limits::CAS_ATTEMPTS {
             // Yield the gate on each conflict so a busy replica cannot starve the next request.
@@ -162,19 +160,14 @@ impl AgentState {
                 }
                 None => (missing(&receipt_key), 1),
             };
-            let pool_record =
-                self.store.get(&pool_key).await?.ok_or_else(|| {
-                    Error::Invalid("target alias has no shared service pool".into())
-                })?;
-            let pool: PoolIntent = pool_record.decode()?;
+            let (pool_record, pool) = self
+                .load::<PoolIntent>(&pool_key)
+                .await?
+                .ok_or_else(|| Error::Invalid("target alias has no shared service pool".into()))?;
             let (queue_check, mut queue) = self
                 .queue_snapshot(&scope.tenant, &scope.template, &scope.alias)
                 .await?;
-            let session_record = self.store.get(&session_key).await?;
-            let saved = session_record
-                .as_ref()
-                .map(Record::decode::<Session>)
-                .transpose()?;
+            let stored = self.load::<Session>(&session_key).await?;
             let now = self.store.time_ms().await?;
             if let Some(w) = queue.items.iter().find(|w| w.matches(request)) {
                 if w.until <= now {
@@ -185,7 +178,7 @@ impl AgentState {
                 }
             }
             queue.prune(now);
-            if let Some(session) = &saved {
+            if let Some((record, session)) = &stored {
                 if matches!(session.phase, SessionPhase::Closing | SessionPhase::Closed) {
                     return Err(Error::Conflict("session is no longer open".into()));
                 }
@@ -193,9 +186,6 @@ impl AgentState {
                     .idle_deadline_unix_ms
                     .is_some_and(|expiry| expiry <= now)
                 {
-                    let record = session_record
-                        .as_ref()
-                        .ok_or_else(|| Error::Corrupt("session missing".into()))?;
                     self.expire_idle_session(&session_key, record, session)
                         .await?;
                     // Re-read the pool and Session before admitting against the current alias.
@@ -211,6 +201,17 @@ impl AgentState {
                     ));
                 }
             }
+            let (session_check, saved) = match stored {
+                Some((row, saved)) => (check(&session_key, &row), Some(saved)),
+                None => (missing(&session_key), None),
+            };
+            let queue_key = queue_check.key.clone();
+            let mut checks = vec![
+                check(&pool_key, &pool_record),
+                receipt_check,
+                session_check,
+                queue_check,
+            ];
             if pool.control.retiring && saved.is_none() {
                 return Err(Error::Unavailable("service pool is retiring".into()));
             }
@@ -227,48 +228,48 @@ impl AgentState {
                 }
                 if !session.member_detached {
                     let key = mapped_member_key(scope, &session.mapping)?;
-                    if let Some(record) = self.store.get(&key).await? {
-                        let member: ServiceMember = record.decode()?;
-                        if member.matches_mapping(&session.mapping) && member.old_runtime_stopped()
-                        {
-                            old_attachment = Some((key, record, member));
-                        }
-                    }
-                    if old_attachment.is_none() {
+                    let Some((record, member)) =
+                        self.load::<ServiceMember>(&key).await?.filter(|(_, m)| {
+                            m.matches_mapping(&session.mapping) && m.old_runtime_stopped()
+                        })
+                    else {
                         return Ok(Admission::WaitingForReplacement);
-                    }
+                    };
+                    old_attachment = Some((key, record, member, session.mapping.clone()));
                 }
                 true
             } else {
                 false
             };
-            let directed = if let Some(id) = &request.member_id {
+            let existing = saved.as_ref().filter(|_| !replacing);
+            let pinned = request
+                .member_id
+                .as_deref()
+                .or_else(|| existing.map(|s| s.mapping.member_id.as_str()));
+            let directed = if let Some(id) = pinned {
                 let k = member_key(&scope.tenant, &scope.template, &scope.alias, id)?;
-                let row =
-                    self.store.get(&k).await?.ok_or_else(|| {
-                        Error::Invalid("member does not belong to this pool".into())
-                    })?;
-                let member: ServiceMember = row.decode()?;
-                if member.phase != ServiceMemberPhase::Ready
-                    || !member.route_ready
-                    || member.runtime_id.is_none()
-                {
+                let Some((row, member)) = self.load::<ServiceMember>(&k).await? else {
+                    return if request.member_id.is_some() {
+                        Err(Error::Invalid("member does not belong to this pool".into()))
+                    } else {
+                        Ok(Admission::WaitingForReplacement)
+                    };
+                };
+                if request.member_id.is_some() && !member.ready_for_admission() {
                     return Err(Error::Unavailable("requested member unavailable".into()));
                 }
                 Some((k, row, member))
             } else {
                 None
             };
-            let version = if let Some((_, _, member)) = &directed {
-                member.binding.template_ref.name().to_owned()
-            } else if let Some(session) = saved.as_ref().filter(|_| !replacing) {
-                session.mapping.version.clone()
-            } else {
-                pool.config
-                    .select(&scope.session)
-                    .map_err(Error::Invalid)?
-                    .to_owned()
-            };
+            let version = match (&directed, existing) {
+                (Some((_, _, member)), _) if request.member_id.is_some() => {
+                    member.binding.template_ref.name()
+                }
+                (_, Some(session)) => session.mapping.version.as_str(),
+                _ => pool.config.select(&scope.session).map_err(Error::Invalid)?,
+            }
+            .to_owned();
             let template = self
                 .template(&scope.tenant, &scope.template, &version)
                 .await?
@@ -277,29 +278,20 @@ impl AgentState {
                 .service
                 .select(&template.service)
                 .map_err(Error::Invalid)?;
-            let pinned = request.member_id.clone().or_else(|| {
-                saved
-                    .as_ref()
-                    .filter(|_| !replacing)
-                    .map(|s| s.mapping.member_id.clone())
-            });
-            let turn = queue.turn(request, &version, pinned.as_deref());
-            let candidate = match &saved {
-                Some(session) if !replacing => self.pinned_candidate(session).await?,
-                _ if directed.is_some() => directed,
-                _ if !turn => None,
-                _ => {
-                    let exclude = saved.as_ref().map(|s| s.mapping.member_id.as_str());
-                    self.new_session_candidate(
-                        scope,
-                        &version,
-                        exclude,
-                        &queue,
-                        pool.policy.target_concurrency,
-                        now,
-                    )
-                    .await?
-                }
+            let turn = queue.turn(request, &version, pinned);
+            let candidate = if pinned.is_some() || !turn {
+                directed.filter(|(_, _, m)| existing.is_none_or(|s| m.can_route(&s.mapping)))
+            } else {
+                let exclude = saved.as_ref().map(|s| s.mapping.member_id.as_str());
+                self.new_session_candidate(
+                    scope,
+                    &version,
+                    exclude,
+                    &queue,
+                    pool.policy.target_concurrency,
+                    now,
+                )
+                .await?
             };
             if deadline <= now {
                 return Ok(Admission::DeadlineElapsed { until: deadline });
@@ -333,22 +325,13 @@ impl AgentState {
                     id: request.request_id.clone(),
                     owner: request.owner.clone(),
                     version,
-                    pinned,
+                    pinned: pinned.map(str::to_owned),
                     until,
                     live_until: now.saturating_add(500),
                     since: now,
                 });
-                let checks = vec![
-                    check(&pool_key, &pool_record),
-                    receipt_check,
-                    queue_check.clone(),
-                    Check {
-                        key: session_key.clone(),
-                        expected: session_record.as_ref().map(|r| r.revision.clone()),
-                    },
-                ];
                 self.renew_waiters(scope, &mut queue, now).await;
-                let mut writes = vec![put(&queue_check.key, &queue)?];
+                let mut writes = vec![put(&queue_key, &queue)?];
                 if let Some(mut session) =
                     saved.filter(|s| !replacing && s.idle_deadline_unix_ms.is_some())
                 {
@@ -360,11 +343,7 @@ impl AgentState {
                     continue;
                 }
                 if before != queue.sequence {
-                    let _ = self.pool_wake.send([
-                        scope.tenant.clone(),
-                        scope.template.clone(),
-                        scope.alias.clone(),
-                    ]);
+                    let _ = self.pool_wake.send(scope.pool_key());
                 }
                 return Ok(Admission::Full { until });
             };
@@ -374,28 +353,28 @@ impl AgentState {
                 .as_ref()
                 .and_then(|session| session.idle_deadline_unix_ms);
             let ttl = request.effective_ttl_seconds();
-            let previous_mapping = saved.as_ref().map(|s| s.mapping.clone());
-            let mut session = match saved.filter(|_| !replacing) {
-                Some(session) => session,
-                None => Session {
-                    scope: scope.clone(),
-                    mapping: member.session_mapping(uuid::Uuid::new_v4().to_string())?,
-                    phase: SessionPhase::Active,
-                    effective_ttl_seconds: ttl,
-                    in_flight: 0,
-                    idle_deadline_unix_ms: None,
-                    last_activity_unix_ms: now,
-                    member_detached: false,
+            let (mapping, in_flight, member_detached) = match saved.filter(|_| !replacing) {
+                Some(session) => (session.mapping, session.in_flight, session.member_detached),
+                None => (
+                    member.session_mapping(uuid::Uuid::new_v4().to_string())?,
+                    0,
+                    false,
+                ),
+            };
+            let mut session = Session {
+                scope: scope.clone(),
+                mapping,
+                phase: if ttl == 0 {
+                    SessionPhase::Closing
+                } else {
+                    SessionPhase::Active
                 },
+                effective_ttl_seconds: ttl,
+                in_flight,
+                idle_deadline_unix_ms: None,
+                last_activity_unix_ms: now,
+                member_detached,
             };
-            session.phase = if ttl == 0 {
-                SessionPhase::Closing
-            } else {
-                SessionPhase::Active
-            };
-            session.effective_ttl_seconds = ttl;
-            session.idle_deadline_unix_ms = None;
-            session.last_activity_unix_ms = now;
             increment(&mut session.in_flight)?;
             increment(&mut member.running_requests)?;
             let receipt = Receipt {
@@ -410,16 +389,7 @@ impl AgentState {
                 lease_until_unix_ms: now.saturating_add(LEASE_MS),
             };
             let unsettled = unsettled_key(&receipt)?;
-            let mut checks = vec![
-                check(&pool_key, &pool_record),
-                check(&key, &member_record),
-                Check {
-                    key: session_key.clone(),
-                    expected: session_record.map(|record| record.revision),
-                },
-                receipt_check,
-                missing(&unsettled),
-            ];
+            checks.extend([check(&key, &member_record), missing(&unsettled)]);
             let mut writes = vec![
                 put(&session_key, &session)?,
                 put(&receipt_key, &receipt)?,
@@ -427,13 +397,10 @@ impl AgentState {
             ];
             if !queue.items.is_empty() {
                 queue.admitted(request, &member.binding.binding_id);
-                writes.push(put(&queue_check.key, &queue)?);
+                writes.push(put(&queue_key, &queue)?);
             }
-            checks.push(queue_check);
             let mut deletes = Vec::new();
-            if let Some((old_key, old_record, mut old_member)) = old_attachment {
-                let previous_mapping = previous_mapping
-                    .ok_or_else(|| Error::Corrupt("replacement has no previous mapping".into()))?;
+            if let Some((old_key, old_record, mut old_member, previous_mapping)) = old_attachment {
                 if !self
                     .detach_session(
                         scope,
@@ -463,12 +430,7 @@ impl AgentState {
             match self.store.commit(&tx).await {
                 Ok(true) => {
                     if !queue.items.is_empty() {
-                        self.wake_waiters(&[
-                            scope.tenant.clone(),
-                            scope.template.clone(),
-                            scope.alias.clone(),
-                        ])
-                        .await;
+                        self.wake_waiters(&scope.pool_key()).await;
                     }
                     return Ok(Admission::Reserved(receipt));
                 }
@@ -496,7 +458,7 @@ impl AgentState {
     /// Forwarding or Suspect receipts are safe to repeat from teardown alone.
     pub async fn prepare_unsent_retry(&self, request: &AdmissionRequest) -> Result<()> {
         let Some(previous) = self
-            .read_service_receipt(request, &receipt_key(request)?)
+            .read_service_receipt(request, &receipt_key(&request.scope, &request.request_id)?)
             .await?
         else {
             return Err(Error::Conflict("attempt missing".into()));
@@ -527,33 +489,22 @@ impl AgentState {
     }
 
     pub async fn has_service_receipt(&self, r: &AdmissionRequest) -> Result<bool> {
-        Ok(self.store.get(&receipt_key(r)?).await?.is_some())
+        Ok(self
+            .store
+            .get(&receipt_key(&r.scope, &r.request_id)?)
+            .await?
+            .is_some())
     }
     async fn read_service_receipt(
         &self,
         request: &AdmissionRequest,
         key: &Key,
     ) -> Result<Option<Receipt>> {
-        let Some(record) = self.store.get(key).await? else {
-            return Ok(None);
-        };
-        let receipt = checked_receipt(request, &record)?;
-        Ok(Some(receipt))
-    }
-
-    async fn pinned_candidate(
-        &self,
-        session: &Session,
-    ) -> Result<Option<(Key, Record, ServiceMember)>> {
-        let key = mapped_member_key(&session.scope, &session.mapping)?;
-        let Some(record) = self.store.get(&key).await? else {
-            return Ok(None);
-        };
-        let member: ServiceMember = record.decode()?;
-        if !member.can_route(&session.mapping) {
-            return Ok(None);
-        }
-        Ok(Some((key, record, member)))
+        self.store
+            .get(key)
+            .await?
+            .map(|row| checked_receipt(request, &row))
+            .transpose()
     }
 
     pub(crate) async fn new_session_candidate(
@@ -568,35 +519,28 @@ impl AgentState {
         let pinned = queue.pinned_counts();
         let mut best = 0;
         let index = Index::service_members(&scope.tenant, &scope.template, &scope.alias);
-        let mut cursor = None;
         let mut candidate: Option<(Key, Record, ServiceMember)> = None;
-        loop {
-            let page = self.store.page(&index, cursor.as_deref(), PAGE).await?;
-            let more = page.len() == PAGE;
-            for (position, record) in page {
-                cursor = Some(position);
-                let member: ServiceMember = record.decode()?;
-                if member.binding.template_ref.name() != version
-                    || exclude_member == Some(member.binding.binding_id.as_str())
-                {
-                    continue;
-                }
-                let free = member.free_slots(limit, &pinned, now);
-                if free > 0
-                    && (free > best
-                        || (free == best
-                            && candidate.as_ref().is_some_and(|(_, _, m)| {
-                                member.binding.binding_id < m.binding.binding_id
-                            })))
-                {
-                    best = free;
-                    candidate = Some((member.key()?, record, member));
-                }
+        let mut rows = self.scan(index);
+        while let Some(record) = rows.next().await? {
+            let member: ServiceMember = record.decode()?;
+            if member.binding.template_ref.name() != version
+                || exclude_member == Some(member.binding.binding_id.as_str())
+            {
+                continue;
             }
-            if !more {
-                return Ok(candidate);
+            let free = member.free_slots(limit, &pinned, now);
+            if free > 0
+                && (free > best
+                    || (free == best
+                        && candidate.as_ref().is_some_and(|(_, _, m)| {
+                            member.binding.binding_id < m.binding.binding_id
+                        })))
+            {
+                best = free;
+                candidate = Some((member.key()?, record, member));
             }
         }
+        Ok(candidate)
     }
 
     async fn expire_idle_session(&self, key: &Key, record: &Record, saved: &Session) -> Result<()> {
@@ -652,10 +596,9 @@ impl AgentState {
         evidence: RuntimeFailureEvidence,
     ) -> Result<()> {
         let key = saved.key()?;
-        let Some(record) = self.store.get(&key).await? else {
+        let Some((record, mut member)) = self.load::<ServiceMember>(&key).await? else {
             return Ok(());
         };
-        let mut member: ServiceMember = record.decode()?;
         if member.generation != saved.generation || member.runtime_id != saved.runtime_id {
             return Ok(());
         }
@@ -684,87 +627,42 @@ impl AgentState {
                 return Ok(());
             }
         }
-        let scope = &member.binding;
-        let index = Index(format!(
-            "service-active-session:{}",
-            adx_agent_core::encode_key(&[
-                &scope.tenant,
-                &scope.template,
-                &member.alias,
-                &scope.binding_id,
-            ])
-        ));
-        let mut cursor = None;
-        loop {
-            let records = self.store.page(&index, cursor.as_deref(), PAGE).await?;
-            let more = records.len() == PAGE;
-            for (position, record) in records {
-                cursor = Some(position);
-                let session: SessionScope = record.decode()?;
-                let key = session_key(&session)?;
-                let Some(record) = self.store.get(&key).await? else {
-                    continue;
-                };
-                let mut session: Session = record.decode()?;
-                if session.phase == SessionPhase::Active
-                    && session.mapping.binding_generation == member.generation
-                    && Some(&session.mapping.runtime_id) == member.runtime_id.as_ref()
-                {
-                    session.phase = SessionPhase::RecoveryRequired;
-                    self.store
-                        .commit(&Transaction::new(
-                            vec![check(&key, &record)],
-                            vec![put(&key, &session)?],
-                        )?)
-                        .await?;
-                }
-            }
-            if !more {
-                return Ok(());
+        let mut rows = self.scan(member.activity_index("service-active-session"));
+        while let Some(record) = rows.next().await? {
+            let session: SessionScope = record.decode()?;
+            let key = session_key(&session)?;
+            let Some((record, mut session)) = self.load::<Session>(&key).await? else {
+                continue;
+            };
+            if session.phase == SessionPhase::Active
+                && session.mapping.binding_generation == member.generation
+                && Some(&session.mapping.runtime_id) == member.runtime_id.as_ref()
+            {
+                session.phase = SessionPhase::RecoveryRequired;
+                self.store
+                    .commit(&Transaction::new(
+                        vec![check(&key, &record)],
+                        vec![put(&key, &session)?],
+                    )?)
+                    .await?;
             }
         }
+        Ok(())
     }
 
     /// Reconcile idle affinities and abandoned receipts against the Store clock.
     pub async fn sweep_service_activity(&self, member: &ServiceMember) -> Result<()> {
-        let scope = &member.binding;
-        let indexes = ["service-unsettled-receipt", "service-active-session"];
-        for kind in indexes {
-            let index = Index(format!(
-                "{kind}:{}",
-                adx_agent_core::encode_key(&[
-                    &scope.tenant,
-                    &scope.template,
-                    &member.alias,
-                    &scope.binding_id,
-                ])
-            ));
-            let mut cursor = None;
-            loop {
-                let page = self.store.page(&index, cursor.as_deref(), PAGE).await?;
-                let more = page.len() == PAGE;
-                for (position, record) in page {
-                    cursor = Some(position);
-                    match kind {
-                        "service-active-session"
-                            if member.phase == ServiceMemberPhase::Draining
-                                && member.old_runtime_stopped() =>
-                        {
-                            self.detach_stopped_member_session(&record.decode()?, member)
-                                .await?
-                        }
-                        "service-active-session" => {
-                            self.sweep_idle_session(&record.decode()?).await?
-                        }
-                        _ => {
-                            self.sweep_abandoned_receipt(&record.decode()?, member)
-                                .await?
-                        }
-                    }
-                }
-                if !more {
-                    break;
-                }
+        let mut receipts = self.scan(member.activity_index("service-unsettled-receipt"));
+        while let Some(row) = receipts.next().await? {
+            self.sweep_abandoned_receipt(&row.decode()?, member).await?;
+        }
+        let mut sessions = self.scan(member.activity_index("service-active-session"));
+        while let Some(row) = sessions.next().await? {
+            let scope = row.decode()?;
+            if member.phase == ServiceMemberPhase::Draining && member.old_runtime_stopped() {
+                self.detach_stopped_member_session(&scope, member).await?;
+            } else {
+                self.sweep_idle_session(&scope).await?;
             }
         }
         Ok(())
@@ -783,10 +681,9 @@ impl AgentState {
             &saved.binding.binding_id,
         )?;
         for _ in 0..limits::CAS_ATTEMPTS {
-            let Some(record) = self.store.get(&key).await? else {
+            let Some((record, mut session)) = self.load::<Session>(&key).await? else {
                 return Ok(());
             };
-            let mut session: Session = record.decode()?;
             if session.member_detached
                 || !saved.matches_mapping(&session.mapping)
                 || session.in_flight != 0
@@ -797,10 +694,10 @@ impl AgentState {
             {
                 return Ok(());
             }
-            let Some(member_record) = self.store.get(&member_key).await? else {
+            let Some((member_record, mut member)) = self.load::<ServiceMember>(&member_key).await?
+            else {
                 return Ok(());
             };
-            let mut member: ServiceMember = member_record.decode()?;
             if member.generation != saved.generation
                 || member.runtime_id != saved.runtime_id
                 || member.phase != ServiceMemberPhase::Draining
@@ -843,10 +740,9 @@ impl AgentState {
 
     async fn sweep_idle_session(&self, scope: &SessionScope) -> Result<()> {
         let key = session_key(scope)?;
-        let Some(record) = self.store.get(&key).await? else {
+        let Some((record, session)) = self.load::<Session>(&key).await? else {
             return Ok(());
         };
-        let session: Session = record.decode()?;
         let now = self.store.time_ms().await?;
         if session.phase == SessionPhase::Active
             && session.in_flight == 0
@@ -886,11 +782,10 @@ impl AgentState {
         request: &AdmissionRequest,
         member: &ServiceMember,
     ) -> Result<()> {
-        let key = receipt_key(request)?;
-        let Some(record) = self.store.get(&key).await? else {
+        let key = receipt_key(&request.scope, &request.request_id)?;
+        let Some((record, mut receipt)) = self.load::<Receipt>(&key).await? else {
             return Ok(());
         };
-        let mut receipt: Receipt = record.decode()?;
         if member.old_runtime_stopped()
             && receipt.mapping.binding_generation == member.generation
             && Some(&receipt.mapping.runtime_id) == member.runtime_id.as_ref()
@@ -923,14 +818,12 @@ impl AgentState {
     pub async fn transition_receipt(&self, update: &ReceiptUpdate, deadline: u64) -> Result<()> {
         let request = &update.request;
         request.validate().map_err(Error::Invalid)?;
-        let key = receipt_key(request)?;
+        let key = receipt_key(&request.scope, &request.request_id)?;
         for _ in 0..limits::CAS_ATTEMPTS {
-            let record = self
-                .store
-                .get(&key)
+            let (record, mut receipt) = self
+                .load::<Receipt>(&key)
                 .await?
                 .ok_or_else(|| Error::Conflict("receipt missing".into()))?;
-            let mut receipt: Receipt = record.decode()?;
             if receipt.admission_id != update.admission_id || receipt.request.owner != request.owner
             {
                 return Err(Error::Conflict(
@@ -943,12 +836,10 @@ impl AgentState {
             match (update.kind, receipt.phase) {
                 (ReceiptUpdateKind::Forwarding, ReceiptPhase::Reserved) => {
                     let member_key = mapped_member_key(&request.scope, &receipt.mapping)?;
-                    let member_record = self
-                        .store
-                        .get(&member_key)
+                    let (member_record, member) = self
+                        .load::<ServiceMember>(&member_key)
                         .await?
                         .ok_or_else(|| Error::Conflict("receipt member missing".into()))?;
-                    let member: ServiceMember = member_record.decode()?;
                     if !member.can_route(&receipt.mapping) {
                         return Err(Error::Conflict(
                             "admitted runtime is no longer routable".into(),
@@ -1019,15 +910,13 @@ impl AgentState {
         admission_id: &str,
         expired_reservation: bool,
     ) -> Result<()> {
-        let receipt_key = receipt_key(request)?;
+        let receipt_key = receipt_key(&request.scope, &request.request_id)?;
         let session_key = session_key(&request.scope)?;
         for _ in 0..limits::CAS_ATTEMPTS {
-            let receipt_record = self
-                .store
-                .get(&receipt_key)
+            let (receipt_record, mut receipt) = self
+                .load::<Receipt>(&receipt_key)
                 .await?
                 .ok_or_else(|| Error::Conflict("receipt missing".into()))?;
-            let mut receipt: Receipt = receipt_record.decode()?;
             if receipt.admission_id != admission_id || receipt.request.owner != request.owner {
                 return Err(Error::Conflict(
                     "receipt owner or admission ID changed".into(),
@@ -1039,22 +928,18 @@ impl AgentState {
             if receipt.phase == ReceiptPhase::Completed {
                 return Ok(());
             }
-            let session_record = self
-                .store
-                .get(&session_key)
+            let (session_record, mut session) = self
+                .load::<Session>(&session_key)
                 .await?
                 .ok_or_else(|| Error::Corrupt("receipt session missing".into()))?;
-            let mut session: Session = session_record.decode()?;
             if receipt.mapping.revision != session.mapping.revision {
                 return Err(Error::Conflict("receipt mapping has been replaced".into()));
             }
             let member_key = mapped_member_key(&request.scope, &receipt.mapping)?;
-            let member_record = self
-                .store
-                .get(&member_key)
+            let (member_record, mut member) = self
+                .load::<ServiceMember>(&member_key)
                 .await?
                 .ok_or_else(|| Error::Corrupt("receipt member missing".into()))?;
-            let mut member: ServiceMember = member_record.decode()?;
             let unsettled = unsettled_key(&receipt)?;
             let Some(unsettled_record) = self.store.get(&unsettled).await? else {
                 continue;
@@ -1163,6 +1048,19 @@ pub(crate) fn mapped_member_key(scope: &SessionScope, mapping: &SessionMapping) 
 }
 
 impl ServiceMember {
+    fn activity_index(&self, kind: &str) -> Index {
+        let scope = &self.binding;
+        Index(format!(
+            "{kind}:{}",
+            adx_agent_core::encode_key(&[
+                &scope.tenant,
+                &scope.template,
+                &self.alias,
+                &scope.binding_id
+            ])
+        ))
+    }
+
     fn matches_mapping(&self, m: &SessionMapping) -> bool {
         self.binding.binding_id == m.member_id
             && self.generation == m.binding_generation

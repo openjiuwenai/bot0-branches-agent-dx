@@ -1,6 +1,6 @@
 //! Scoped administration for the durable alias pool and its sessions.
 use crate::{
-    session::{mapped_member_key, session_key, HISTORY_RETENTION_MS},
+    session::{mapped_member_key, receipt_key, session_key, HISTORY_RETENTION_MS},
     state::{check, put},
     AgentState, Check, Error, Key, PoolIntent, Record, Result, Revision, ServiceMember,
     ServiceMemberPhase, Transaction,
@@ -151,20 +151,10 @@ impl AgentState {
             } => {
                 let scope = scoped_session(&request.scope, session_id)?;
                 adx_agent_core::identifier(request_id, "request ID").map_err(Error::Invalid)?;
-                let key = Key::new(
-                    "service-receipt",
-                    &[
-                        &scope.tenant,
-                        &scope.template,
-                        &scope.alias,
-                        &scope.session,
-                        request_id,
-                    ],
-                )?;
-                let Some(record) = self.store.get(&key).await? else {
+                let key = receipt_key(&scope, request_id)?;
+                let Some((_, receipt)) = self.load::<Receipt>(&key).await? else {
                     return Ok(None);
                 };
-                let receipt: Receipt = record.decode()?;
                 json!({ "admission_id": receipt.admission_id, "request_id": request_id, "phase": receipt.phase,"attempt":receipt.attempt,"unsent":receipt.unsent,
                     "mapping_revision": receipt.mapping.revision, "updated_unix_ms": receipt.updated_unix_ms })
             }
@@ -207,12 +197,10 @@ impl AgentState {
             if let Some(record) = self.store.get(&op_key).await? {
                 return read_command(record, &fingerprint);
             }
-            let pool_record = self
-                .store
-                .get(&pool_key)
+            let (pool_record, mut pool) = self
+                .load::<PoolIntent>(&pool_key)
                 .await?
                 .ok_or_else(|| Error::Invalid("service pool does not exist".into()))?;
-            let mut pool: PoolIntent = pool_record.decode()?;
             let mut operation = PoolOperation {
                 operation_id: input.operation_id.clone(),
                 revision: Revision::new().as_str().into(),
@@ -245,21 +233,15 @@ impl AgentState {
                     pool.scale_revision = operation.revision.clone();
                     writes.push(put(&pool_key, &pool)?);
                 }
-                action => {
-                    let session_id = match action {
-                        PoolAction::Close { session_id }
-                        | PoolAction::Recover { session_id }
-                        | PoolAction::Rebuild { session_id, .. } => session_id,
-                        _ => return Err(Error::Invalid("invalid session operation".into())),
-                    };
+                action @ (PoolAction::Close { session_id }
+                | PoolAction::Recover { session_id }
+                | PoolAction::Rebuild { session_id, .. }) => {
                     let scope = scoped_session(&input.scope, session_id)?;
                     let key = session_key(&scope)?;
-                    let record = self
-                        .store
-                        .get(&key)
+                    let (record, mut session) = self
+                        .load::<Session>(&key)
                         .await?
                         .ok_or_else(|| Error::Invalid("session does not exist".into()))?;
-                    let mut session: Session = record.decode()?;
                     if session.mapping.revision != input.expected_revision {
                         return Err(Error::Conflict("session mapping revision changed".into()));
                     }
@@ -275,21 +257,12 @@ impl AgentState {
                         Some(old_record.decode::<ServiceMember>()?)
                     };
                     let previous_mapping = session.mapping.clone();
-                    let mut release_attachment = false;
                     match action {
-                        PoolAction::Close { .. }
-                            if matches!(
-                                session.phase,
-                                SessionPhase::Active
-                                    | SessionPhase::RecoveryRequired
-                                    | SessionPhase::Closing
-                            ) =>
-                        {
+                        PoolAction::Close { .. } if session.phase != SessionPhase::Closed => {
                             session.phase = SessionPhase::Closing;
                             session.idle_deadline_unix_ms = None;
                             if session.in_flight == 0 {
                                 session.phase = SessionPhase::Closed;
-                                release_attachment = true;
                             }
                         }
                         PoolAction::Recover { .. }
@@ -310,10 +283,9 @@ impl AgentState {
                             ..
                         } if session.phase == SessionPhase::RecoveryRequired
                             && session.in_flight == 0
-                            && (session.member_detached
-                                || attached
-                                    .as_ref()
-                                    .is_some_and(ServiceMember::old_runtime_stopped))
+                            && attached
+                                .as_ref()
+                                .is_none_or(ServiceMember::old_runtime_stopped)
                             && !pool.control.retiring =>
                         {
                             let version =
@@ -337,7 +309,6 @@ impl AgentState {
                             session.phase = SessionPhase::Active;
                             session.member_detached = false;
                             replacement.attach_session(&session, &mut checks, &mut writes)?;
-                            release_attachment = true;
                             writes.push(put(&candidate, &replacement)?);
                         }
                         _ => {
@@ -346,7 +317,9 @@ impl AgentState {
                             ))
                         }
                     }
-                    if let Some(member) = attached.as_mut().filter(|_| release_attachment) {
+                    let release = session.phase == SessionPhase::Closed
+                        || matches!(action, PoolAction::Rebuild { .. });
+                    if let Some(member) = attached.as_mut().filter(|_| release) {
                         if !self
                             .detach_session(
                                 &scope,

@@ -203,23 +203,13 @@ impl Activator {
             Some(source) => source.samples(now).await?,
             None => RuntimeSamples::new(),
         };
-        let mut cursor = None;
-        loop {
-            let page = self.state.service_pools(cursor.as_deref(), 32).await?;
-            let more = page.len() == 32;
-            for (key, pool) in page {
-                cursor = Some(key);
-                if let Err(error) = self
-                    .sample_service_alias(&pool, now, &samples, settings, previous)
-                    .await
-                {
-                    tracing::warn!(%error, "Service alias sampling incomplete");
-                }
-            }
-            if !more {
-                break;
-            }
-        }
+        let history = &*previous;
+        let current = &samples;
+        self.visit_pools(None, |pool| async move {
+            self.sample_service_alias(&pool, now, current, settings, history)
+                .await
+        })
+        .await?;
         for (identity, new) in samples {
             let history = previous
                 .entry(identity)

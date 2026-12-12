@@ -270,10 +270,7 @@ impl AgentApi {
             duration_ms = admission_started.elapsed().as_secs_f64() * 1000.0
         );
         let receipt = result?;
-        if receipt.request.request_id != admission.request_id
-            || receipt.request.scope != admission.scope
-            || receipt.request.owner != admission.owner
-        {
+        if !same_request(&receipt, &admission) {
             return Err(Error::OutcomeUnknown(
                 "admission response identity mismatch".into(),
             ));
@@ -318,11 +315,11 @@ impl AgentApi {
                     | IngressOpenError::Auth(_)
                     | IngressOpenError::Draining),
                 )) => {
-                    self.finish_session(receipt, ReceiptUpdateKind::Complete);
+                    self.finish_session(receipt);
                     return error_response(error);
                 }
                 Err(_) => {
-                    self.finish_session(receipt, ReceiptUpdateKind::Complete);
+                    self.finish_session(receipt);
                     return agent_response::session_error_response(Error::Unavailable(
                         "route deadline elapsed".into(),
                     ));
@@ -330,7 +327,7 @@ impl AgentApi {
                 Ok(Err(_)) => {}
             }
             if tokio::time::Instant::now() + delay >= prepared.context.deadline() {
-                self.finish_session(receipt, ReceiptUpdateKind::Complete);
+                self.finish_session(receipt);
                 return agent_response::session_error_response(Error::Unavailable(
                     "no route to admitted runtime".into(),
                 ));
@@ -347,12 +344,7 @@ impl AgentApi {
                 let mut retry = receipt.request.clone();
                 retry.retry_of = Some(receipt.admission_id.clone());
                 match self.managed.admit_service(&prepared.context, &retry).await {
-                    Ok(next)
-                        if next.request.owner == retry.owner
-                            && next.request.scope == retry.scope
-                            && next.request.request_id == retry.request_id
-                            && next.attempt > receipt.attempt =>
-                    {
+                    Ok(next) if same_request(&next, &retry) && next.attempt > receipt.attempt => {
                         receipt = next;
                         refreshed = false;
                     }
@@ -363,7 +355,7 @@ impl AgentApi {
                     }
                     Err(Error::NotReady(_)) => {}
                     Err(error) => {
-                        self.finish_session(receipt, ReceiptUpdateKind::Complete);
+                        self.finish_session(receipt);
                         return agent_response::session_error_response(error);
                     }
                 }
@@ -401,10 +393,11 @@ impl AgentApi {
         response
     }
 
-    fn finish_session(self: &Arc<Self>, receipt: Receipt, kind: ReceiptUpdateKind) {
+    fn finish_session(self: &Arc<Self>, receipt: Receipt) {
         let api = self.clone();
         tokio::spawn(async move {
-            api.report_session(&receipt, kind).await;
+            api.report_session(&receipt, ReceiptUpdateKind::Complete)
+                .await;
         });
     }
 
@@ -469,6 +462,11 @@ impl AgentApi {
             let _ = completed.send(end);
         })
     }
+}
+
+fn same_request(receipt: &Receipt, input: &AdmissionRequest) -> bool {
+    let saved = &receipt.request;
+    saved.request_id == input.request_id && saved.scope == input.scope && saved.owner == input.owner
 }
 
 fn receipt_update(receipt: &Receipt, kind: ReceiptUpdateKind) -> ReceiptUpdate {

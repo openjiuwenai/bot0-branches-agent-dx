@@ -1,7 +1,7 @@
 //! Capacity is planned from live waiting groups, never from historical rejections.
 use crate::{
     state::{check, put},
-    AgentState, Error, Index, Key, PoolIntent, Result, Revision, ServiceMember,
+    AgentState, Error, Key, PoolIntent, Result, Revision, ServiceMember,
     ServiceMemberPhase as Phase, Transaction,
 };
 use adx_agent_core::service_pool::Capacity;
@@ -18,10 +18,9 @@ impl AgentState {
         high: bool,
     ) -> Result<bool> {
         let key = saved.key()?;
-        let Some(row) = self.store.get(&key).await? else {
+        let Some((row, mut m)) = self.load::<ServiceMember>(&key).await? else {
             return Ok(false);
         };
-        let mut m: ServiceMember = row.decode()?;
         if m.runtime_id != saved.runtime_id || m.phase != Phase::Ready {
             return Ok(false);
         }
@@ -55,10 +54,9 @@ impl AgentState {
     pub async fn plan_service_capacity(&self, saved: &PoolIntent) -> Result<bool> {
         let c = &saved.config;
         let key = Key::new("service-pool", &[&c.tenant, &c.template, &c.alias])?;
-        let Some(record) = self.store.get(&key).await? else {
+        let Some((record, mut pool)) = self.load::<PoolIntent>(&key).await? else {
             return Ok(false);
         };
-        let mut pool: PoolIntent = record.decode()?;
         if pool.alias_revision != saved.alias_revision
             || pool.scale_revision != saved.scale_revision
             || pool.control.retiring
@@ -81,22 +79,7 @@ impl AgentState {
             .map(|r| r.as_str().to_string());
         let mut checks = vec![check(&key, &record), settings_check, qcheck.clone()];
         let mut writes = Vec::new();
-        let mut members = Vec::new();
-        let mut cursor = None;
-        let index = Index::service_members(&c.tenant, &c.template, &c.alias);
-        loop {
-            let page = self.store.page(&index, cursor.as_deref(), 64).await?;
-            let more = page.len() == 64;
-            for (pos, row) in page {
-                cursor = Some(pos);
-                let member: ServiceMember = row.decode()?;
-                checks.push(check(&member.key()?, &row));
-                members.push(member);
-            }
-            if !more {
-                break;
-            }
-        }
+        let members = self.member_snapshot(c, Some(&mut checks)).await?;
         let floor = pool
             .policy
             .weighted_targets(&c.versions, pool.policy.reserved_replicas)
@@ -262,7 +245,6 @@ impl AgentState {
             let cancel = m.phase == Phase::Starting
                 && m.creation_attempt.is_none()
                 && cap.pending > 0
-                && cap.additional(base, concurrency) == 0
                 && Capacity {
                     pending: cap.pending - 1,
                     ..*cap

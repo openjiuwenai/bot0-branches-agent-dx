@@ -135,16 +135,10 @@ impl Activator {
         }) {
             return Ok(());
         }
-        let evidence = if observed.as_ref().is_some_and(|environment| {
-            environment.phase == EnvironmentPhase::Deleted
-                && environment.runtime_id.as_deref() == Some(&mapping.runtime_id)
-        }) {
-            RuntimeFailureEvidence::EnvironmentDeleted
-        } else if self.confirm_member_deletion(&member).await? {
-            RuntimeFailureEvidence::RuntimeStopped
-        } else {
-            RuntimeFailureEvidence::Unconfirmed
-        };
+        let evidence = self
+            .runtime_evidence(&member, observed.as_ref())
+            .await?
+            .unwrap_or(RuntimeFailureEvidence::Unconfirmed);
         self.state
             .mark_service_runtime_failed(&member, evidence)
             .await?;

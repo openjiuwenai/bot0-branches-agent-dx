@@ -69,8 +69,12 @@ pub struct AgentState {
 }
 pub(crate) fn binding_key(scope: &Scope) -> Result<Key> {
     scope.validate().map_err(Error::Invalid)?;
+    binding_record_key("binding", scope)
+}
+
+pub(crate) fn binding_record_key(kind: &str, scope: &Scope) -> Result<Key> {
     Key::new(
-        "binding",
+        kind,
         &[
             &scope.tenant,
             &scope.template,
@@ -102,6 +106,43 @@ impl AgentState {
             templates: Arc::new(Mutex::new(BoundedCache::new(TEMPLATE_CACHE_ENTRIES))),
         }
     }
+    pub(crate) async fn load<T: DeserializeOwned>(&self, key: &Key) -> Result<Option<(Record, T)>> {
+        self.store
+            .get(key)
+            .await?
+            .map(|row| {
+                let value = row.decode()?;
+                Ok((row, value))
+            })
+            .transpose()
+    }
+
+    pub(crate) async fn snapshot<T: DeserializeOwned + Default>(
+        &self,
+        key: Key,
+    ) -> Result<(Check, T)> {
+        Ok(match self.load(&key).await? {
+            Some((row, value)) => (check(&key, &row), value),
+            None => (
+                Check {
+                    key,
+                    expected: None,
+                },
+                T::default(),
+            ),
+        })
+    }
+
+    pub(crate) fn scan(&self, index: Index) -> IndexScan<'_> {
+        IndexScan {
+            store: self.store.as_ref(),
+            index,
+            cursor: None,
+            rows: Default::default(),
+            done: false,
+        }
+    }
+
     // Serialize only contended retries on this replica. Redis CAS remains authoritative.
     pub(crate) async fn admission_gate(&self, key: &Key) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
@@ -633,5 +674,31 @@ impl AgentState {
         } else {
             Err(Error::Conflict("binding changed during deletion".into()))
         }
+    }
+}
+
+pub(crate) struct IndexScan<'a> {
+    store: &'a dyn Repository,
+    index: Index,
+    cursor: Option<String>,
+    rows: std::vec::IntoIter<(String, Record)>,
+    done: bool,
+}
+
+impl IndexScan<'_> {
+    pub(crate) async fn next(&mut self) -> Result<Option<Record>> {
+        const PAGE: usize = 32;
+        if self.rows.len() == 0 && !self.done {
+            let rows = self
+                .store
+                .page(&self.index, self.cursor.as_deref(), PAGE)
+                .await?;
+            self.done = rows.len() < PAGE;
+            self.rows = rows.into_iter();
+        }
+        Ok(self.rows.next().map(|(position, row)| {
+            self.cursor = Some(position);
+            row
+        }))
     }
 }
